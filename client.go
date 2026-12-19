@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -99,19 +98,6 @@ func cachePath(cacheID, action string) string {
 	return "/v1/caches/" + url.PathEscape(cacheID) + "/" + action
 }
 
-func validateThreshold(threshold *float64) error {
-	if threshold == nil {
-		return nil
-	}
-	if math.IsNaN(*threshold) || math.IsInf(*threshold, 0) {
-		return invalidInputError("threshold must be a finite number", FieldError{
-			Field:   "threshold",
-			Message: "must be finite",
-		})
-	}
-	return nil
-}
-
 func validateSetRequest(req SetRequest) error {
 	if req.ExpireInSeconds > 0 && req.ExpireAt != nil {
 		return invalidInputError(
@@ -156,11 +142,10 @@ type wireCandidate struct {
 }
 
 type wireGetResponse struct {
-	CacheID          string             `json:"cache_id"`
-	Encrypted        bool               `json:"encrypted"`
-	Candidates       []wireCandidate    `json:"candidates"`
-	ThresholdApplied float64            `json:"threshold_applied"`
-	Reason           NoCandidatesReason `json:"reason"`
+	CacheID    string             `json:"cache_id"`
+	Encrypted  bool               `json:"encrypted"`
+	Candidates []wireCandidate    `json:"candidates"`
+	Reason     NoCandidatesReason `json:"reason"`
 }
 
 type wireSetRequest struct {
@@ -198,7 +183,6 @@ type wireDiffResponse struct {
 	CacheID       string       `json:"cache_id"`
 	Encrypted     bool         `json:"encrypted"`
 	Question      string       `json:"question"`
-	Threshold     float64      `json:"threshold"`
 	From          wireDiffSide `json:"from"`
 	To            wireDiffSide `json:"to"`
 	AnswerChanged *bool        `json:"answer_changed"`
@@ -301,9 +285,6 @@ func (c *Client) getWithConfig(
 	if req.K < 0 {
 		return nil, invalidInputError("k must be >= 0", FieldError{Field: "k", Message: "must be >= 0"})
 	}
-	if err := validateThreshold(req.Threshold); err != nil {
-		return nil, err
-	}
 
 	var wire wireGetResponse
 	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "get"), req, &wire, true, timeout); err != nil {
@@ -323,11 +304,10 @@ func (c *Client) getWithConfig(
 	}
 
 	return &GetResponse{
-		CacheID:          wire.CacheID,
-		Encrypted:        wire.Encrypted,
-		Candidates:       candidates,
-		ThresholdApplied: wire.ThresholdApplied,
-		Reason:           wire.Reason,
+		CacheID:    wire.CacheID,
+		Encrypted:  wire.Encrypted,
+		Candidates: candidates,
+		Reason:     wire.Reason,
 	}, nil
 }
 
@@ -448,9 +428,6 @@ func (c *Client) diffWithConfig(
 	if err := validateCacheID(cacheID); err != nil {
 		return nil, err
 	}
-	if err := validateThreshold(req.Threshold); err != nil {
-		return nil, err
-	}
 
 	var wire wireDiffResponse
 	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "diff"), req, &wire, true, c.callTimeout); err != nil {
@@ -493,7 +470,6 @@ func (c *Client) diffWithConfig(
 		CacheID:       wire.CacheID,
 		Encrypted:     wire.Encrypted,
 		Question:      wire.Question,
-		Threshold:     wire.Threshold,
 		From:          fromSide,
 		To:            toSide,
 		AnswerChanged: answerChanged,

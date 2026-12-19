@@ -11,7 +11,7 @@ const (
 	DefaultBundleVersion = "default"
 
 	// Version is the semantic version of this SDK.
-	Version = "0.1.0"
+	Version = "0.2.0"
 )
 
 // Default timing and retry constants.
@@ -25,7 +25,7 @@ const (
 )
 
 // Ptr returns a pointer to v. Useful for optional pointer fields such as
-// GetRequest.Threshold or DiffRequest.Threshold.
+// SetRequest.ExpireAt or ProducedAnswer.ExpireAt.
 func Ptr[T any](v T) *T {
 	return &v
 }
@@ -84,21 +84,19 @@ type Candidate struct {
 
 // GetRequest is the input for POST /v1/caches/{cache_id}/get.
 type GetRequest struct {
-	BundleID      string   `json:"bundle_id"`
-	BundleVersion string   `json:"bundle_version,omitempty"`
-	Question      string   `json:"question"`
-	K             int      `json:"k,omitempty"`
-	Threshold     *float64 `json:"threshold,omitempty"`
-	Consistent    bool     `json:"consistent,omitempty"`
+	BundleID      string `json:"bundle_id"`
+	BundleVersion string `json:"bundle_version,omitempty"`
+	Question      string `json:"question"`
+	K             int    `json:"k,omitempty"`
+	Consistent    bool   `json:"consistent,omitempty"`
 }
 
 // GetResponse is returned by Client.Get.
 type GetResponse struct {
-	CacheID          string             `json:"cache_id"`
-	Encrypted        bool               `json:"encrypted"`
-	Candidates       []Candidate        `json:"candidates"`
-	ThresholdApplied float64            `json:"threshold_applied"`
-	Reason           NoCandidatesReason `json:"reason,omitempty"`
+	CacheID    string             `json:"cache_id"`
+	Encrypted  bool               `json:"encrypted"`
+	Candidates []Candidate        `json:"candidates"`
+	Reason     NoCandidatesReason `json:"reason,omitempty"`
 }
 
 // SetRequest is the input for POST /v1/caches/{cache_id}/set.
@@ -154,11 +152,10 @@ type DeleteBundlesResult struct {
 
 // DiffRequest is the input for POST /v1/caches/{cache_id}/diff.
 type DiffRequest struct {
-	BundleID    string   `json:"bundle_id"`
-	FromVersion string   `json:"from_version"`
-	ToVersion   string   `json:"to_version"`
-	Question    string   `json:"question"`
-	Threshold   *float64 `json:"threshold,omitempty"`
+	BundleID    string `json:"bundle_id"`
+	FromVersion string `json:"from_version"`
+	ToVersion   string `json:"to_version"`
+	Question    string `json:"question"`
 }
 
 // DiffSide holds the match result for one side (From or To) of a DiffResponse.
@@ -174,7 +171,6 @@ type DiffResponse struct {
 	CacheID       string   `json:"cache_id"`
 	Encrypted     bool     `json:"encrypted"`
 	Question      string   `json:"question"`
-	Threshold     float64  `json:"threshold"`
 	From          DiffSide `json:"from"`
 	To            DiffSide `json:"to"`
 	AnswerChanged *bool    `json:"answer_changed,omitempty"`
@@ -268,7 +264,6 @@ type GetOrSetRequest struct {
 	BundleID      string
 	BundleVersion string
 	Question      string
-	Threshold     *float64
 	Consistent    bool
 }
 

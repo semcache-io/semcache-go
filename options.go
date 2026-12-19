@@ -243,13 +243,6 @@ func WithGetK(k int) BundleGetOption {
 	}
 }
 
-// WithGetThreshold overrides the similarity threshold for a lookup.
-func WithGetThreshold(threshold float64) BundleGetOption {
-	return func(req *GetRequest) {
-		req.Threshold = Ptr(threshold)
-	}
-}
-
 // WithGetConsistent requests a strongly consistent read.
 func WithGetConsistent(consistent bool) BundleGetOption {
 	return func(req *GetRequest) {
@@ -337,13 +330,6 @@ func WithExpireAt(t time.Time) BundleSetOption {
 // GetOrSetOption configures Bundle.GetOrSet.
 type GetOrSetOption func(*GetOrSetRequest)
 
-// WithGetOrSetThreshold overrides the similarity threshold for the lookup.
-func WithGetOrSetThreshold(threshold float64) GetOrSetOption {
-	return func(req *GetOrSetRequest) {
-		req.Threshold = Ptr(threshold)
-	}
-}
-
 // WithGetOrSetConsistent requests a strongly consistent lookup.
 func WithGetOrSetConsistent(consistent bool) GetOrSetOption {
 	return func(req *GetOrSetRequest) {
@@ -353,13 +339,6 @@ func WithGetOrSetConsistent(consistent bool) GetOrSetOption {
 
 // DiffOption configures Bundle.Diff.
 type DiffOption func(*DiffRequest)
-
-// WithDiffThreshold overrides the similarity threshold for a diff query.
-func WithDiffThreshold(threshold float64) DiffOption {
-	return func(req *DiffRequest) {
-		req.Threshold = Ptr(threshold)
-	}
-}
 
 // ListEntriesOption configures Bundle.ListEntries and Bundle.IterEntries.
 type ListEntriesOption func(*ListEntriesRequest)

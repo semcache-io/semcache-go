@@ -55,7 +55,6 @@ func (c *Client) getOrSetWithConfig(
 		BundleVersion: req.BundleVersion,
 		Question:      req.Question,
 		K:             1,
-		Threshold:     req.Threshold,
 		Consistent:    req.Consistent,
 	}, keyring, c.getTimeout)
 	if err == nil {

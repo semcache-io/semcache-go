@@ -152,7 +152,7 @@ for version, err := range doc.IterVersions(ctx) {
 
 ```go
 // Compare cached answers between two document snapshots.
-diff, err := doc.Diff(ctx, "v1", "v2", "What was Q1 revenue?", semcache.WithDiffThreshold(0.9))
+diff, err := doc.Diff(ctx, "v1", "v2", "What was Q1 revenue?")
 if err != nil {
 	log.Fatal(err)
 }

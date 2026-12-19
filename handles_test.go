@@ -56,10 +56,9 @@ func TestShouldScopeCacheWithPerCacheKeyringAndDefaultTTL(t *testing.T) {
 				})
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"cache_id":          testCacheID,
-				"encrypted":         true,
-				"threshold_applied": 0.9,
-				"candidates":        cands,
+				"cache_id":   testCacheID,
+				"encrypted":  true,
+				"candidates": cands,
 			})
 		}
 	}))
@@ -164,8 +163,11 @@ func TestShouldExerciseScopedBundleHandleAndImmutabilityAndConcurrency(t *testin
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/caches/" + testCacheID + "/get":
+			if _, hasThreshold := req["threshold"]; hasThreshold {
+				t.Errorf("/get body must never contain threshold: %s", string(body))
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"cache_id": testCacheID, "encrypted": false, "threshold_applied": 0.9,
+				"cache_id": testCacheID, "encrypted": false,
 				"candidates": []any{}, "reason": "no_entries",
 			})
 		case "/v1/caches/" + testCacheID + "/set":
@@ -177,8 +179,11 @@ func TestShouldExerciseScopedBundleHandleAndImmutabilityAndConcurrency(t *testin
 		case "/v1/caches/" + testCacheID + "/delete-bundle":
 			_ = json.NewEncoder(w).Encode(map[string]any{"cache_id": testCacheID, "deleted": true})
 		case "/v1/caches/" + testCacheID + "/diff":
+			if _, hasThreshold := req["threshold"]; hasThreshold {
+				t.Errorf("/diff body must never contain threshold: %s", string(body))
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"cache_id": testCacheID, "encrypted": false, "question": req["question"], "threshold": 0.92,
+				"cache_id": testCacheID, "encrypted": false, "question": req["question"],
 				"from": map[string]any{"bundle_version": req["from_version"]},
 				"to":   map[string]any{"bundle_version": req["to_version"]},
 			})
@@ -221,7 +226,7 @@ func TestShouldExerciseScopedBundleHandleAndImmutabilityAndConcurrency(t *testin
 	}
 
 	// Bundle.Get with options.
-	if _, err := bV2.Get(ctx, "Q?", WithGetK(3), WithGetThreshold(0.88), WithGetConsistent(true)); err != nil {
+	if _, err := bV2.Get(ctx, "Q?", WithGetK(3), WithGetConsistent(true)); err != nil {
 		t.Fatalf("bV2.Get: %v", err)
 	}
 	// Bundle.Set with options & validation errors.
@@ -245,7 +250,7 @@ func TestShouldExerciseScopedBundleHandleAndImmutabilityAndConcurrency(t *testin
 	// Bundle.GetOrSet.
 	out, err := bV2.GetOrSet(ctx, "Q?", func(context.Context) (ProducedAnswer, error) {
 		return ProducedAnswer{Answer: "A"}, nil
-	}, WithGetOrSetThreshold(0.91), WithGetOrSetConsistent(true))
+	}, WithGetOrSetConsistent(true))
 	if err != nil || !out.Stored {
 		t.Fatalf("bV2.GetOrSet: out=%+v err=%v", out, err)
 	}
@@ -258,8 +263,8 @@ func TestShouldExerciseScopedBundleHandleAndImmutabilityAndConcurrency(t *testin
 		t.Fatalf("bV2.DeleteAll: res=%+v err=%v", res, err)
 	}
 
-	// Bundle.Diff with threshold option.
-	if _, err := bV2.Diff(ctx, "v1", "v2", "Q?", WithDiffThreshold(0.92)); err != nil {
+	// Bundle.Diff.
+	if _, err := bV2.Diff(ctx, "v1", "v2", "Q?"); err != nil {
 		t.Fatalf("bV2.Diff: %v", err)
 	}
 

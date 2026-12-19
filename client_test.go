@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -143,8 +142,8 @@ func TestShouldCallAllNinePlumbingEndpoints(t *testing.T) {
 		if got := r.Header.Get("Accept"); got != "application/json" {
 			t.Errorf("Accept = %q, want application/json", got)
 		}
-		if !strings.HasPrefix(r.Header.Get("User-Agent"), "semcache-go/") {
-			t.Errorf("User-Agent = %q", r.Header.Get("User-Agent"))
+		if got := r.Header.Get("User-Agent"); got != "semcache-go/"+Version {
+			t.Errorf("User-Agent = %q, want %q", got, "semcache-go/"+Version)
 		}
 
 		body, _ := io.ReadAll(r.Body)
@@ -170,16 +169,15 @@ func TestShouldCallAllNinePlumbingEndpoints(t *testing.T) {
 			if req["bundle_id"] != "docs/q1.pdf" || req["question"] != "Q1 revenue?" {
 				t.Errorf("unexpected /get body: %s", string(body))
 			}
-			if req["threshold"] != 0.0 {
-				t.Errorf("expected explicit 0.0 threshold, got %#v", req["threshold"])
+			if _, hasThreshold := req["threshold"]; hasThreshold {
+				t.Errorf("/get body must never contain threshold: %s", string(body))
 			}
 			if req["consistent"] != true {
 				t.Errorf("expected consistent=true, got %#v", req["consistent"])
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"cache_id":          testCacheID,
-				"encrypted":         false,
-				"threshold_applied": 0.0,
+				"cache_id":  testCacheID,
+				"encrypted": false,
 				"candidates": []map[string]any{
 					{
 						"question":    "What was Q1 revenue?",
@@ -232,11 +230,13 @@ func TestShouldCallAllNinePlumbingEndpoints(t *testing.T) {
 			if req["from_version"] != "v1" || req["to_version"] != "v2" {
 				t.Errorf("unexpected /diff body: %s", string(body))
 			}
+			if _, hasThreshold := req["threshold"]; hasThreshold {
+				t.Errorf("/diff body must never contain threshold: %s", string(body))
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"cache_id":       testCacheID,
 				"encrypted":      false,
 				"question":       "Q1 revenue?",
-				"threshold":      0.85,
 				"answer_changed": true,
 				"from": map[string]any{
 					"bundle_version": "v1",
@@ -324,7 +324,6 @@ func TestShouldCallAllNinePlumbingEndpoints(t *testing.T) {
 	getRes, err := c.Get(ctx, testCacheID, GetRequest{
 		BundleID:   "docs/q1.pdf",
 		Question:   "Q1 revenue?",
-		Threshold:  Ptr(0.0),
 		Consistent: true,
 	})
 	if err != nil {
@@ -367,7 +366,6 @@ func TestShouldCallAllNinePlumbingEndpoints(t *testing.T) {
 		FromVersion: "v1",
 		ToVersion:   "v2",
 		Question:    "Q1 revenue?",
-		Threshold:   Ptr(0.85),
 	})
 	if err != nil {
 		t.Fatalf("Diff: %v", err)
@@ -454,9 +452,8 @@ func TestShouldEncryptAndDecryptTransparentlyIncludingDiffRecomputation(t *testi
 				ver = DefaultBundleVersion
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"cache_id":          testCacheID,
-				"encrypted":         true,
-				"threshold_applied": 0.9,
+				"cache_id":  testCacheID,
+				"encrypted": true,
 				"candidates": []map[string]any{
 					{
 						"question":    "What was Q1 revenue?",
@@ -503,7 +500,6 @@ func TestShouldEncryptAndDecryptTransparentlyIncludingDiffRecomputation(t *testi
 				"cache_id":       testCacheID,
 				"encrypted":      true,
 				"question":       "What was Q1 revenue?",
-				"threshold":      0.85,
 				"from":           makeSide(fromVer),
 				"to":             makeSide(toVer),
 				"answer_changed": nil,
@@ -672,9 +668,6 @@ func TestShouldValidateSetAndQueryInputsClientSide(t *testing.T) {
 	if _, err := c.Get(ctx, testCacheID, GetRequest{BundleID: "b", Question: "q", K: -1}); err == nil {
 		t.Fatal("expected error for negative K")
 	}
-	if _, err := c.Get(ctx, testCacheID, GetRequest{BundleID: "b", Question: "q", Threshold: Ptr(math.NaN())}); err == nil {
-		t.Fatal("expected error for NaN threshold")
-	}
 	if _, err := c.ListEntries(ctx, testCacheID, ListEntriesRequest{Limit: -5}); err == nil {
 		t.Fatal("expected error for negative limit")
 	}
@@ -772,5 +765,110 @@ func TestShouldDecode421WrongRegionAndProblemDetails(t *testing.T) {
 	}
 	if !se.IsRetryable() || !se.IsDegradable() {
 		t.Fatal("502 unavailable must be retryable and degradable")
+	}
+}
+
+func TestShouldNeverEmitThresholdInGetAndDiffJSONPayloads(t *testing.T) {
+	if Version != "0.2.0" {
+		t.Fatalf("Version = %q, want %q", Version, "0.2.0")
+	}
+
+	getJSON, err := json.Marshal(GetRequest{
+		BundleID:      "docs/q1.pdf",
+		BundleVersion: "v1",
+		Question:      "What was Q1 revenue?",
+		K:             3,
+		Consistent:    true,
+	})
+	if err != nil {
+		t.Fatalf("marshal GetRequest: %v", err)
+	}
+	var getMap map[string]any
+	if err := json.Unmarshal(getJSON, &getMap); err != nil {
+		t.Fatalf("unmarshal GetRequest JSON: %v", err)
+	}
+	if _, exists := getMap["threshold"]; exists {
+		t.Fatalf("GetRequest JSON must not contain threshold: %s", string(getJSON))
+	}
+
+	diffJSON, err := json.Marshal(DiffRequest{
+		BundleID:    "docs/q1.pdf",
+		FromVersion: "v1",
+		ToVersion:   "v2",
+		Question:    "What was Q1 revenue?",
+	})
+	if err != nil {
+		t.Fatalf("marshal DiffRequest: %v", err)
+	}
+	var diffMap map[string]any
+	if err := json.Unmarshal(diffJSON, &diffMap); err != nil {
+		t.Fatalf("unmarshal DiffRequest JSON: %v", err)
+	}
+	if _, exists := diffMap["threshold"]; exists {
+		t.Fatalf("DiffRequest JSON must not contain threshold: %s", string(diffJSON))
+	}
+
+	var seenGet, seenDiff int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("User-Agent"); got != "semcache-go/0.2.0" {
+			t.Errorf("User-Agent = %q, want semcache-go/0.2.0", got)
+		}
+		body, _ := io.ReadAll(r.Body)
+		var payload map[string]any
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Errorf("unmarshal request body on %s: %v", r.URL.Path, err)
+		}
+		if _, exists := payload["threshold"]; exists {
+			t.Errorf("%s payload must never contain threshold: %s", r.URL.Path, string(body))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/caches/" + testCacheID + "/get":
+			seenGet++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id":   testCacheID,
+				"encrypted":  false,
+				"candidates": []any{},
+				"reason":     "no_entries",
+			})
+		case "/v1/caches/" + testCacheID + "/diff":
+			seenDiff++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id":  testCacheID,
+				"encrypted": false,
+				"question":  "What was Q1 revenue?",
+				"from":      map[string]any{"bundle_version": "v1", "reason": "no_entries"},
+				"to":        map[string]any{"bundle_version": "v2", "reason": "no_entries"},
+			})
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	c := newTestClient(t, srv)
+	cache, err := c.Cache(testCacheID)
+	if err != nil {
+		t.Fatalf("client.Cache: %v", err)
+	}
+	bundle := cache.Bundle("docs/q1.pdf", "v1")
+
+	if _, err := c.Get(ctx, testCacheID, GetRequest{BundleID: "docs/q1.pdf", Question: "Q?"}); err != nil {
+		t.Fatalf("Client.Get: %v", err)
+	}
+	if _, err := bundle.Get(ctx, "Q?", WithGetK(2), WithGetConsistent(true)); err != nil {
+		t.Fatalf("Bundle.Get: %v", err)
+	}
+	if _, err := c.Diff(ctx, testCacheID, DiffRequest{BundleID: "docs/q1.pdf", FromVersion: "v1", ToVersion: "v2", Question: "Q?"}); err != nil {
+		t.Fatalf("Client.Diff: %v", err)
+	}
+	if _, err := bundle.Diff(ctx, "v1", "v2", "Q?"); err != nil {
+		t.Fatalf("Bundle.Diff: %v", err)
+	}
+
+	if seenGet != 2 || seenDiff != 2 {
+		t.Fatalf("expected 2 /get and 2 /diff calls, got /get=%d /diff=%d", seenGet, seenDiff)
 	}
 }

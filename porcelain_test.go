@@ -28,11 +28,13 @@ func TestShouldHandleGetOrSetAllOutcomes(t *testing.T) {
 			if req["k"] != 1.0 {
 				t.Errorf("GetOrSet must send k=1, got %#v", req["k"])
 			}
+			if _, hasThreshold := req["threshold"]; hasThreshold {
+				t.Errorf("GetOrSet /get body must never contain threshold: %s", string(body))
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"cache_id":          testCacheID,
-				"encrypted":         false,
-				"threshold_applied": 0.9,
+				"cache_id":  testCacheID,
+				"encrypted": false,
 				"candidates": []map[string]any{
 					{
 						"question":    "What was Q1 revenue?",
@@ -74,11 +76,10 @@ func TestShouldHandleGetOrSetAllOutcomes(t *testing.T) {
 			switch r.URL.Path {
 			case "/v1/caches/" + testCacheID + "/get":
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"cache_id":          testCacheID,
-					"encrypted":         false,
-					"threshold_applied": 0.9,
-					"candidates":        []any{},
-					"reason":            "no_match",
+					"cache_id":   testCacheID,
+					"encrypted":  false,
+					"candidates": []any{},
+					"reason":     "no_match",
 				})
 			case "/v1/caches/" + testCacheID + "/set":
 				body, _ := io.ReadAll(r.Body)
@@ -120,11 +121,10 @@ func TestShouldHandleGetOrSetAllOutcomes(t *testing.T) {
 				setCalls++
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"cache_id":          testCacheID,
-				"encrypted":         false,
-				"threshold_applied": 0.9,
-				"candidates":        []any{},
-				"reason":            "no_entries",
+				"cache_id":   testCacheID,
+				"encrypted":  false,
+				"candidates": []any{},
+				"reason":     "no_entries",
 			})
 		}))
 		defer srv.Close()
@@ -150,7 +150,7 @@ func TestShouldHandleGetOrSetAllOutcomes(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			if r.URL.Path == "/v1/caches/"+testCacheID+"/get" {
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"cache_id": testCacheID, "encrypted": false, "threshold_applied": 0.9, "candidates": []any{},
+					"cache_id": testCacheID, "encrypted": false, "candidates": []any{},
 				})
 				return
 			}
@@ -317,7 +317,7 @@ func TestShouldHandleGetOrSetAllOutcomes(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			if r.URL.Path == "/v1/caches/"+testCacheID+"/get" {
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"cache_id": testCacheID, "encrypted": false, "threshold_applied": 0.9, "candidates": []any{},
+					"cache_id": testCacheID, "encrypted": false, "candidates": []any{},
 				})
 				return
 			}
@@ -347,7 +347,7 @@ func TestShouldHandleGetOrSetAllOutcomes(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"cache_id": testCacheID, "encrypted": false, "threshold_applied": 0.9, "candidates": []any{},
+				"cache_id": testCacheID, "encrypted": false, "candidates": []any{},
 			})
 		}))
 		defer srv.Close()
@@ -370,7 +370,7 @@ func TestShouldHandleGetOrSetAllOutcomes(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"cache_id": testCacheID, "encrypted": false, "threshold_applied": 0.9, "candidates": []any{},
+				"cache_id": testCacheID, "encrypted": false, "candidates": []any{},
 			})
 		}))
 		defer srv.Close()
