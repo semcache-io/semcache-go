@@ -1,0 +1,776 @@
+package semcache
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+const testCacheID = "01960000-0000-7000-8000-000000000001"
+
+func newTestClient(t *testing.T, srv *httptest.Server, extra ...ClientOption) *Client {
+	t.Helper()
+	opts := []ClientOption{
+		WithEndpoint(srv.URL),
+		WithAPIKey("sk_test_123"),
+		WithHTTPClient(srv.Client()),
+		WithRetryPolicy(RetryPolicy{MaxAttempts: 1}),
+	}
+	opts = append(opts, extra...)
+	c, err := NewClient(opts...)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	return c
+}
+
+func TestShouldValidateClientOptions(t *testing.T) {
+	c, err := NewClient()
+	if err != nil {
+		t.Fatalf("NewClient default: %v", err)
+	}
+	if c.Endpoint() != DefaultEndpoint {
+		t.Fatalf("default endpoint = %q, want %q", c.Endpoint(), DefaultEndpoint)
+	}
+
+	cReg, err := NewClient(WithRegion("eu-central-1"))
+	if err != nil {
+		t.Fatalf("NewClient WithRegion: %v", err)
+	}
+	if cReg.Endpoint() != "https://eu-central-1.api.semcache.io" {
+		t.Fatalf("regional endpoint = %q", cReg.Endpoint())
+	}
+
+	cTwoChar, err := NewClient(WithRegion("us"))
+	if err != nil {
+		t.Fatalf("NewClient WithRegion(us): %v", err)
+	}
+	if cTwoChar.Endpoint() != "https://us.api.semcache.io" {
+		t.Fatalf("2-char regional endpoint = %q", cTwoChar.Endpoint())
+	}
+
+	cTrim, err := NewClient(WithEndpoint("https://custom.example.com///"))
+	if err != nil {
+		t.Fatalf("NewClient WithEndpoint trailing slash: %v", err)
+	}
+	if cTrim.Endpoint() != "https://custom.example.com" {
+		t.Fatalf("trimmed endpoint = %q", cTrim.Endpoint())
+	}
+
+	// Mutually exclusive endpoint and region.
+	if _, err := NewClient(WithEndpoint("https://api.semcache.io"), WithRegion("us-east-1")); err == nil {
+		t.Fatal("expected error when both WithEndpoint and WithRegion are provided")
+	}
+
+	invalidRegions := []string{
+		"",
+		"a",
+		strings.Repeat("a", 33),
+		"US-east-1",
+		"-us-east-1",
+		"us-east-1-",
+		"us--east-1",
+		"1us-east",
+		" us-east-1",
+		"us-east-1 ",
+		"us_east_1",
+	}
+	for _, r := range invalidRegions {
+		if _, err := NewClient(WithRegion(r)); err == nil {
+			t.Fatalf("expected error for invalid region %q", r)
+		}
+	}
+
+	invalidEndpoints := []string{
+		"",
+		"ftp://api.semcache.io",
+		"https://",
+		"https://api.semcache.io?foo=bar",
+		"https://api.semcache.io#frag",
+	}
+	for _, ep := range invalidEndpoints {
+		if _, err := NewClient(WithEndpoint(ep)); err == nil {
+			t.Fatalf("expected error for invalid endpoint %q", ep)
+		}
+	}
+
+	if _, err := NewClient(WithCallTimeout(0)); err == nil {
+		t.Fatal("expected error for zero call timeout")
+	}
+	if _, err := NewClient(WithGetTimeout(-time.Second)); err == nil {
+		t.Fatal("expected error for negative get timeout")
+	}
+	if _, err := NewClient(WithRetryPolicy(RetryPolicy{MaxAttempts: 0})); err == nil {
+		t.Fatal("expected error for MaxAttempts == 0")
+	}
+	if _, err := NewClient(WithRetryPolicy(RetryPolicy{MaxAttempts: 2, InitialBackoff: -1})); err == nil {
+		t.Fatal("expected error for negative InitialBackoff")
+	}
+	if _, err := NewClient(WithRetryPolicy(RetryPolicy{MaxAttempts: 2, InitialBackoff: time.Second, MaxBackoff: 100 * time.Millisecond})); err == nil {
+		t.Fatal("expected error when MaxBackoff < InitialBackoff")
+	}
+	if _, err := NewClient(WithHTTPClient(nil)); err == nil {
+		t.Fatal("expected error for nil HTTPClient")
+	}
+
+	// Passing custom *http.Client must not mutate the caller's CheckRedirect.
+	customHC := &http.Client{}
+	if _, err := NewClient(WithHTTPClient(customHC)); err != nil {
+		t.Fatalf("NewClient with customHC: %v", err)
+	}
+	if customHC.CheckRedirect != nil {
+		t.Fatal("NewClient must not mutate caller's *http.Client")
+	}
+}
+
+func TestShouldCallAllNinePlumbingEndpoints(t *testing.T) {
+	ctx := context.Background()
+	seenPaths := map[string]int{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPaths[r.Method+" "+r.URL.Path]++
+		if got := r.Header.Get("Authorization"); got != "Bearer sk_test_123" {
+			t.Errorf("Authorization = %q, want Bearer sk_test_123", got)
+		}
+		if got := r.Header.Get("Accept"); got != "application/json" {
+			t.Errorf("Accept = %q, want application/json", got)
+		}
+		if !strings.HasPrefix(r.Header.Get("User-Agent"), "semcache-go/") {
+			t.Errorf("User-Agent = %q", r.Header.Get("User-Agent"))
+		}
+
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/regions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"global_endpoint": "https://api.semcache.io",
+				"regions": []map[string]any{
+					{
+						"id":                 "us-east-1",
+						"label":              "US East (Virginia)",
+						"short_label":        "US East",
+						"endpoint":           "https://us-east-1.api.semcache.io",
+						"accepts_new_caches": true,
+					},
+				},
+			})
+		case "POST /v1/caches/" + testCacheID + "/get":
+			var req map[string]any
+			_ = json.Unmarshal(body, &req)
+			if req["bundle_id"] != "docs/q1.pdf" || req["question"] != "Q1 revenue?" {
+				t.Errorf("unexpected /get body: %s", string(body))
+			}
+			if req["threshold"] != 0.0 {
+				t.Errorf("expected explicit 0.0 threshold, got %#v", req["threshold"])
+			}
+			if req["consistent"] != true {
+				t.Errorf("expected consistent=true, got %#v", req["consistent"])
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id":          testCacheID,
+				"encrypted":         false,
+				"threshold_applied": 0.0,
+				"candidates": []map[string]any{
+					{
+						"question":    "What was Q1 revenue?",
+						"answer":      "$42.5M",
+						"etag":        "etag-1",
+						"probability": 0.96,
+						"matched_by":  "meaning",
+						// revision omitted to verify default 1
+					},
+				},
+			})
+		case "POST /v1/caches/" + testCacheID + "/set":
+			var req map[string]any
+			_ = json.Unmarshal(body, &req)
+			if req["bundle_id"] != "docs/q1.pdf" || req["answer"] != "$42.5M" {
+				t.Errorf("unexpected /set body: %s", string(body))
+			}
+			if req["expire_at"] != "2026-12-31T23:59:59Z" {
+				t.Errorf("unexpected expire_at: %#v", req["expire_at"])
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id": testCacheID,
+				"stored":   true,
+				"etag":     "etag-2",
+				"revision": 2,
+			})
+		case "POST /v1/caches/" + testCacheID + "/delete":
+			var req map[string]any
+			_ = json.Unmarshal(body, &req)
+			if req["bundle_id"] != "docs/q1.pdf" || req["question"] != "Q1 revenue?" {
+				t.Errorf("unexpected /delete body: %s", string(body))
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id": testCacheID,
+				"deleted":  true,
+			})
+		case "POST /v1/caches/" + testCacheID + "/delete-bundle":
+			var req map[string]any
+			_ = json.Unmarshal(body, &req)
+			if req["bundle_id"] != "docs/q1.pdf" {
+				t.Errorf("unexpected /delete-bundle body: %s", string(body))
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id": testCacheID,
+				"deleted":  true,
+			})
+		case "POST /v1/caches/" + testCacheID + "/diff":
+			var req map[string]any
+			_ = json.Unmarshal(body, &req)
+			if req["from_version"] != "v1" || req["to_version"] != "v2" {
+				t.Errorf("unexpected /diff body: %s", string(body))
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id":       testCacheID,
+				"encrypted":      false,
+				"question":       "Q1 revenue?",
+				"threshold":      0.85,
+				"answer_changed": true,
+				"from": map[string]any{
+					"bundle_version": "v1",
+					"candidate": map[string]any{
+						"question":    "Q1 revenue?",
+						"answer":      "$40M",
+						"etag":        "e1",
+						"revision":    1,
+						"probability": 1.0,
+						"matched_by":  "exact_text",
+					},
+				},
+				"to": map[string]any{
+					"bundle_version": "v2",
+					"candidate": map[string]any{
+						"question":    "Q1 revenue?",
+						"answer":      "$42.5M",
+						"etag":        "e2",
+						"revision":    2,
+						"probability": 1.0,
+						"matched_by":  "exact_text",
+					},
+				},
+			})
+		case "POST /v1/caches/" + testCacheID + "/entries":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id":  testCacheID,
+				"encrypted": false,
+				"items": []map[string]any{
+					{
+						"id":             "entry-1",
+						"bundle_id":      "docs/q1.pdf",
+						"bundle_version": "v2",
+						"question":       "Empty?",
+						"answer":         "",
+						"answer_bytes":   0,
+						"etag":           "e2",
+						"created_at":     "2026-01-01T00:00:00Z",
+						"updated_at":     "2026-01-01T00:00:00Z",
+					},
+				},
+				"next_cursor": "cur-1",
+			})
+		case "POST /v1/caches/" + testCacheID + "/bundles":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"bundle_id":     "docs/q1.pdf",
+						"created_at":    "2026-01-01T00:00:00Z",
+						"version_count": 2,
+						"entry_count":   5,
+					},
+				},
+				"next_cursor": "",
+			})
+		case "POST /v1/caches/" + testCacheID + "/versions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"bundle_version":   "v2",
+						"previous_version": "v1",
+						"first_seen_at":    "2026-01-02T00:00:00Z",
+					},
+				},
+			})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+
+	// 1. ListRegions
+	regions, err := c.ListRegions(ctx)
+	if err != nil {
+		t.Fatalf("ListRegions: %v", err)
+	}
+	if regions.GlobalEndpoint != "https://api.semcache.io" || len(regions.Regions) != 1 || regions.Regions[0].ID != "us-east-1" {
+		t.Fatalf("unexpected regions: %+v", regions)
+	}
+
+	// 2. Get
+	getRes, err := c.Get(ctx, testCacheID, GetRequest{
+		BundleID:   "docs/q1.pdf",
+		Question:   "Q1 revenue?",
+		Threshold:  Ptr(0.0),
+		Consistent: true,
+	})
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if len(getRes.Candidates) != 1 || getRes.Candidates[0].Revision != 1 || getRes.Candidates[0].MatchedBy != MatchedByMeaning {
+		t.Fatalf("unexpected Get response: %+v", getRes)
+	}
+
+	// 3. Set
+	exp := time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC)
+	setRes, err := c.Set(ctx, testCacheID, SetRequest{
+		BundleID: "docs/q1.pdf",
+		Question: "Q1 revenue?",
+		Answer:   "$42.5M",
+		ExpireAt: &exp,
+	})
+	if err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if !setRes.Stored || setRes.ETag != "etag-2" || setRes.Revision != 2 {
+		t.Fatalf("unexpected Set response: %+v", setRes)
+	}
+
+	// 4. Delete
+	delRes, err := c.Delete(ctx, testCacheID, DeleteRequest{BundleID: "docs/q1.pdf", Question: "Q1 revenue?"})
+	if err != nil || !delRes.Deleted {
+		t.Fatalf("Delete: %+v, err=%v", delRes, err)
+	}
+
+	// 5. DeleteBundle
+	delBundleRes, err := c.DeleteBundle(ctx, testCacheID, "docs/q1.pdf")
+	if err != nil || !delBundleRes.Deleted {
+		t.Fatalf("DeleteBundle: %+v, err=%v", delBundleRes, err)
+	}
+
+	// 6. Diff
+	diffRes, err := c.Diff(ctx, testCacheID, DiffRequest{
+		BundleID:    "docs/q1.pdf",
+		FromVersion: "v1",
+		ToVersion:   "v2",
+		Question:    "Q1 revenue?",
+		Threshold:   Ptr(0.85),
+	})
+	if err != nil {
+		t.Fatalf("Diff: %v", err)
+	}
+	if diffRes.AnswerChanged == nil || !*diffRes.AnswerChanged {
+		t.Fatalf("expected AnswerChanged=true, got %+v", diffRes.AnswerChanged)
+	}
+
+	// 7. ListEntries (preserves empty string answer pointer & default revision 1)
+	entriesRes, err := c.ListEntries(ctx, testCacheID, ListEntriesRequest{IncludeAnswers: true})
+	if err != nil {
+		t.Fatalf("ListEntries: %v", err)
+	}
+	if len(entriesRes.Items) != 1 || entriesRes.Items[0].Answer == nil || *entriesRes.Items[0].Answer != "" || entriesRes.Items[0].Revision != 1 {
+		t.Fatalf("unexpected ListEntries response: %+v", entriesRes)
+	}
+
+	// 8. ListBundles
+	bundlesRes, err := c.ListBundles(ctx, testCacheID, ListBundlesRequest{Match: "docs/*"})
+	if err != nil {
+		t.Fatalf("ListBundles: %v", err)
+	}
+	if len(bundlesRes.Items) != 1 || bundlesRes.Items[0].EntryCount != 5 {
+		t.Fatalf("unexpected ListBundles response: %+v", bundlesRes)
+	}
+
+	// 9. BundleVersions
+	verRes, err := c.BundleVersions(ctx, testCacheID, VersionsRequest{BundleID: "docs/q1.pdf"})
+	if err != nil {
+		t.Fatalf("BundleVersions: %v", err)
+	}
+	if len(verRes.Items) != 1 || verRes.Items[0].PreviousVersion != "v1" {
+		t.Fatalf("unexpected BundleVersions response: %+v", verRes)
+	}
+
+	if len(seenPaths) != 9 {
+		t.Fatalf("expected all 9 endpoints called, saw %d: %v", len(seenPaths), seenPaths)
+	}
+}
+
+func TestShouldEncryptAndDecryptTransparentlyIncludingDiffRecomputation(t *testing.T) {
+	ctx := context.Background()
+	key, err := GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	kr, err := NewKeyring(key)
+	if err != nil {
+		t.Fatalf("NewKeyring: %v", err)
+	}
+
+	storedByVer := map[string]string{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/caches/" + testCacheID + "/set":
+			var req map[string]any
+			_ = json.Unmarshal(body, &req)
+			if req["answer_encrypted"] != true {
+				t.Errorf("expected answer_encrypted=true, got %#v", req["answer_encrypted"])
+			}
+			rawAns, _ := req["answer"].(string)
+			if strings.Contains(rawAns, "$42.5M") || strings.Contains(rawAns, "$45.0M") {
+				t.Errorf("plaintext leaked onto the wire: %q", rawAns)
+			}
+			ver, _ := req["bundle_version"].(string)
+			if ver == "" {
+				ver = DefaultBundleVersion
+			}
+			storedByVer[ver] = rawAns
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id": testCacheID,
+				"stored":   true,
+				"etag":     "e-" + ver,
+				"revision": 1,
+			})
+		case "/v1/caches/" + testCacheID + "/get":
+			var req map[string]any
+			_ = json.Unmarshal(body, &req)
+			ver, _ := req["bundle_version"].(string)
+			if ver == "" {
+				ver = DefaultBundleVersion
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id":          testCacheID,
+				"encrypted":         true,
+				"threshold_applied": 0.9,
+				"candidates": []map[string]any{
+					{
+						"question":    "What was Q1 revenue?",
+						"answer":      storedByVer[ver],
+						"etag":        "e-" + ver,
+						"revision":    1,
+						"probability": 1.0,
+						"matched_by":  "exact_text",
+					},
+					{
+						// Undecryptable candidate should be skipped rather than returning raw ciphertext.
+						"question":    "Corrupt candidate",
+						"answer":      base64.StdEncoding.EncodeToString([]byte("not-valid-payload")),
+						"etag":        "e-bad",
+						"revision":    1,
+						"probability": 0.8,
+						"matched_by":  "meaning",
+					},
+				},
+			})
+		case "/v1/caches/" + testCacheID + "/diff":
+			var req map[string]any
+			_ = json.Unmarshal(body, &req)
+			fromVer, _ := req["from_version"].(string)
+			toVer, _ := req["to_version"].(string)
+			makeSide := func(v string) map[string]any {
+				s := map[string]any{"bundle_version": v}
+				if ans, ok := storedByVer[v]; ok {
+					s["candidate"] = map[string]any{
+						"question":    "What was Q1 revenue?",
+						"answer":      ans,
+						"etag":        "e-" + v,
+						"revision":    1,
+						"probability": 1.0,
+						"matched_by":  "exact_text",
+					}
+				} else {
+					s["reason"] = "no_entries"
+				}
+				return s
+			}
+			// Server leaves answer_changed null on encrypted caches; SDK must recompute locally.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id":       testCacheID,
+				"encrypted":      true,
+				"question":       "What was Q1 revenue?",
+				"threshold":      0.85,
+				"from":           makeSide(fromVer),
+				"to":             makeSide(toVer),
+				"answer_changed": nil,
+			})
+		case "/v1/caches/" + testCacheID + "/entries":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id":  testCacheID,
+				"encrypted": true,
+				"items": []map[string]any{
+					{
+						"id":             "1",
+						"bundle_id":      "docs/q1.pdf",
+						"bundle_version": "v1",
+						"question":       "What was Q1 revenue?",
+						"answer":         storedByVer["v1"],
+						"answer_bytes":   100,
+						"etag":           "e-v1",
+						"revision":       1,
+						"created_at":     "2026-01-01T00:00:00Z",
+						"updated_at":     "2026-01-01T00:00:00Z",
+					},
+					{
+						"id":             "2",
+						"bundle_id":      "docs/q1.pdf",
+						"bundle_version": "v1",
+						"question":       "Corrupt entry",
+						"answer":         "!!!bad!!!",
+						"answer_bytes":   10,
+						"etag":           "e-bad",
+						"revision":       1,
+						"created_at":     "2026-01-01T00:00:00Z",
+						"updated_at":     "2026-01-01T00:00:00Z",
+					},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, WithKeyring(kr))
+
+	// Store default version, v1, v1-same, and v2.
+	if _, err := c.Set(ctx, testCacheID, SetRequest{BundleID: "docs/q1.pdf", Question: "What was Q1 revenue?", Answer: "$42.5M"}); err != nil {
+		t.Fatalf("Set default: %v", err)
+	}
+	if _, err := c.Set(ctx, testCacheID, SetRequest{BundleID: "docs/q1.pdf", BundleVersion: "v1", Question: "What was Q1 revenue?", Answer: "$42.5M"}); err != nil {
+		t.Fatalf("Set v1: %v", err)
+	}
+	if _, err := c.Set(ctx, testCacheID, SetRequest{BundleID: "docs/q1.pdf", BundleVersion: "v1-copy", Question: "What was Q1 revenue?", Answer: "$42.5M"}); err != nil {
+		t.Fatalf("Set v1-copy: %v", err)
+	}
+	if _, err := c.Set(ctx, testCacheID, SetRequest{BundleID: "docs/q1.pdf", BundleVersion: "v2", Question: "What was Q1 revenue?", Answer: "$45.0M"}); err != nil {
+		t.Fatalf("Set v2: %v", err)
+	}
+
+	// Get decrypts valid candidate and drops undecryptable candidate.
+	got, err := c.Get(ctx, testCacheID, GetRequest{BundleID: "docs/q1.pdf", Question: "What was Q1 revenue?"})
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if len(got.Candidates) != 1 || got.Candidates[0].Answer != "$42.5M" {
+		t.Fatalf("unexpected decrypted candidates: %+v", got.Candidates)
+	}
+
+	// Diff v1 vs v2 -> AnswerChanged = true.
+	diffChanged, err := c.Diff(ctx, testCacheID, DiffRequest{
+		BundleID:    "docs/q1.pdf",
+		FromVersion: "v1",
+		ToVersion:   "v2",
+		Question:    "What was Q1 revenue?",
+	})
+	if err != nil {
+		t.Fatalf("Diff v1->v2: %v", err)
+	}
+	if diffChanged.AnswerChanged == nil || !*diffChanged.AnswerChanged {
+		t.Fatalf("expected AnswerChanged=true, got %v", diffChanged.AnswerChanged)
+	}
+	if diffChanged.From.Candidate.Answer != "$42.5M" || diffChanged.To.Candidate.Answer != "$45.0M" {
+		t.Fatalf("unexpected diff decrypted answers: from=%+v to=%+v", diffChanged.From.Candidate, diffChanged.To.Candidate)
+	}
+
+	// Diff v1 vs v1-copy (same plaintext, different ciphertexts) -> AnswerChanged = false!
+	diffSame, err := c.Diff(ctx, testCacheID, DiffRequest{
+		BundleID:    "docs/q1.pdf",
+		FromVersion: "v1",
+		ToVersion:   "v1-copy",
+		Question:    "What was Q1 revenue?",
+	})
+	if err != nil {
+		t.Fatalf("Diff v1->v1-copy: %v", err)
+	}
+	if diffSame.AnswerChanged == nil || *diffSame.AnswerChanged {
+		t.Fatalf("expected AnswerChanged=false for identical decrypted answers, got %v", diffSame.AnswerChanged)
+	}
+
+	// Diff with missing side -> AnswerChanged = nil.
+	diffMissing, err := c.Diff(ctx, testCacheID, DiffRequest{
+		BundleID:    "docs/q1.pdf",
+		FromVersion: "v1",
+		ToVersion:   "v-missing",
+		Question:    "What was Q1 revenue?",
+	})
+	if err != nil {
+		t.Fatalf("Diff missing: %v", err)
+	}
+	if diffMissing.AnswerChanged != nil {
+		t.Fatalf("expected AnswerChanged=nil when one side missing, got %v", *diffMissing.AnswerChanged)
+	}
+
+	// ListEntries decrypts valid answer and drops corrupt answer to nil.
+	list, err := c.ListEntries(ctx, testCacheID, ListEntriesRequest{IncludeAnswers: true})
+	if err != nil {
+		t.Fatalf("ListEntries: %v", err)
+	}
+	if len(list.Items) != 2 {
+		t.Fatalf("expected 2 entries, got %d", len(list.Items))
+	}
+	if list.Items[0].Answer == nil || *list.Items[0].Answer != "$42.5M" {
+		t.Fatalf("expected decrypted entry answer $42.5M, got %v", list.Items[0].Answer)
+	}
+	if list.Items[1].Answer != nil {
+		t.Fatalf("expected undecryptable entry answer to be nil, got %q", *list.Items[1].Answer)
+	}
+}
+
+func TestShouldValidateSetAndQueryInputsClientSide(t *testing.T) {
+	ctx := context.Background()
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	future := time.Now().Add(time.Hour)
+	zeroTime := time.Time{}
+
+	invalidSets := []struct {
+		name string
+		req  SetRequest
+	}{
+		{"expire_in_seconds_and_expire_at", SetRequest{BundleID: "b", Question: "q", Answer: "a", ExpireInSeconds: 60, ExpireAt: &future}},
+		{"zero_expire_at", SetRequest{BundleID: "b", Question: "q", Answer: "a", ExpireAt: &zeroTime}},
+		{"only_if_new_and_if_match", SetRequest{BundleID: "b", Question: "q", Answer: "a", OnlyIfNew: true, IfMatch: "etag-1"}},
+		{"only_if_new_and_if_revision", SetRequest{BundleID: "b", Question: "q", Answer: "a", OnlyIfNew: true, IfRevision: 1}},
+		{"if_match_and_if_revision", SetRequest{BundleID: "b", Question: "q", Answer: "a", IfMatch: "etag-1", IfRevision: 2}},
+		{"all_three_conditionals", SetRequest{BundleID: "b", Question: "q", Answer: "a", OnlyIfNew: true, IfMatch: "etag-1", IfRevision: 2}},
+	}
+	for _, tc := range invalidSets {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := c.Set(ctx, testCacheID, tc.req)
+			var se *Error
+			if !errors.As(err, &se) || se.Kind != ErrorInvalidInput {
+				t.Fatalf("expected invalid_input *Error, got %v", err)
+			}
+		})
+	}
+
+	if _, err := c.Get(ctx, "", GetRequest{BundleID: "b", Question: "q"}); err == nil {
+		t.Fatal("expected error for empty cacheID")
+	}
+	if _, err := c.Get(ctx, "bad/id", GetRequest{BundleID: "b", Question: "q"}); err == nil {
+		t.Fatal("expected error for cacheID containing slash")
+	}
+	if _, err := c.Get(ctx, testCacheID, GetRequest{BundleID: "b", Question: "q", K: -1}); err == nil {
+		t.Fatal("expected error for negative K")
+	}
+	if _, err := c.Get(ctx, testCacheID, GetRequest{BundleID: "b", Question: "q", Threshold: Ptr(math.NaN())}); err == nil {
+		t.Fatal("expected error for NaN threshold")
+	}
+	if _, err := c.ListEntries(ctx, testCacheID, ListEntriesRequest{Limit: -5}); err == nil {
+		t.Fatal("expected error for negative limit")
+	}
+	if _, err := c.ListBundles(ctx, testCacheID, ListBundlesRequest{Limit: -1}); err == nil {
+		t.Fatal("expected error for negative limit")
+	}
+	if _, err := c.BundleVersions(ctx, testCacheID, VersionsRequest{BundleID: "b", Limit: -1}); err == nil {
+		t.Fatal("expected error for negative limit")
+	}
+
+	if calls != 0 {
+		t.Fatalf("expected 0 HTTP calls on client-side validation errors, got %d", calls)
+	}
+}
+
+func TestShouldDecode421WrongRegionAndProblemDetails(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/caches/" + testCacheID + "/get":
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.Header().Set("X-Request-Id", "hdr-req-id")
+			w.WriteHeader(http.StatusMisdirectedRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"type":       "https://semcache.io/errors/wrong-region",
+				"title":      "Wrong region",
+				"status":     421,
+				"detail":     "Cache is hosted in eu-central-1",
+				"kind":       "wrong_region",
+				"request_id": "req-421-abc",
+				"region":     "eu-central-1",
+				"endpoint":   "https://eu-central-1.api.semcache.io",
+			})
+		case "/v1/caches/" + testCacheID + "/set":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"kind":       "invalid_input",
+				"detail":     "Validation failed",
+				"request_id": "req-400",
+				"fields": []map[string]any{
+					{"field": "question", "message": "must not be empty"},
+				},
+			})
+		case "/v1/caches/" + testCacheID + "/delete-bundle":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"kind":   "invalid_input",
+				"title":  "Invalid request",
+				"fields": map[string]any{"bundle_id": "must not be empty"},
+			})
+		case "/v1/caches/" + testCacheID + "/delete":
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("X-Request-Id", "req-plain-502")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("bad gateway"))
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+
+	_, err := c.Get(ctx, testCacheID, GetRequest{BundleID: "b", Question: "q"})
+	var se *Error
+	if !errors.As(err, &se) {
+		t.Fatalf("expected *Error, got %v", err)
+	}
+	if se.Kind != ErrorWrongRegion || se.Status != 421 || se.Region != "eu-central-1" || se.Endpoint != "https://eu-central-1.api.semcache.io" || se.RequestID != "req-421-abc" {
+		t.Fatalf("unexpected 421 Error: %+v", se)
+	}
+	if se.IsRetryable() || se.IsDegradable() {
+		t.Fatal("421 wrong_region must not be retryable or degradable")
+	}
+	if !strings.Contains(se.Error(), "wrong_region") || !strings.Contains(se.Error(), "eu-central-1") {
+		t.Fatalf("unexpected Error() string: %s", se.Error())
+	}
+
+	_, err = c.Set(ctx, testCacheID, SetRequest{BundleID: "b", Question: "", Answer: "a"})
+	se = nil
+	if !errors.As(err, &se) || se.Kind != ErrorInvalidInput || len(se.Fields) != 1 || se.Fields[0].Field != "question" {
+		t.Fatalf("unexpected 400 Error: %+v", se)
+	}
+
+	_, err = c.DeleteBundle(ctx, testCacheID, "")
+	se = nil
+	if !errors.As(err, &se) || se.Kind != ErrorInvalidInput || se.Detail != "Invalid request" || len(se.Fields) != 1 || se.Fields[0].Field != "bundle_id" {
+		t.Fatalf("unexpected map-fields 400 Error: %+v", se)
+	}
+
+	_, err = c.Delete(ctx, testCacheID, DeleteRequest{BundleID: "b", Question: "q"})
+	se = nil
+	if !errors.As(err, &se) || se.Kind != ErrorUnavailable || se.Status != 502 || se.RequestID != "req-plain-502" {
+		t.Fatalf("unexpected 502 Error: %+v", se)
+	}
+	if !se.IsRetryable() || !se.IsDegradable() {
+		t.Fatal("502 unavailable must be retryable and degradable")
+	}
+}

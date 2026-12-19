@@ -1,0 +1,607 @@
+package semcache
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"math"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+	"unicode"
+)
+
+// Client is a low-level Semcache API client. It is immutable after creation
+// and safe for concurrent use by multiple goroutines.
+type Client struct {
+	baseURL     string
+	apiKey      string
+	keyring     *Keyring
+	callTimeout time.Duration
+	getTimeout  time.Duration
+	retry       RetryPolicy
+	httpClient  *http.Client
+}
+
+// NewClient constructs a new Semcache API client using functional options.
+func NewClient(opts ...ClientOption) (*Client, error) {
+	cfg := clientConfig{
+		callTimeout: DefaultCallTimeout,
+		getTimeout:  DefaultGetTimeout,
+		retry: RetryPolicy{
+			MaxAttempts:    DefaultMaxAttempts,
+			InitialBackoff: DefaultInitialBackoff,
+			MaxBackoff:     DefaultMaxBackoff,
+		},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.err != nil {
+		return nil, cfg.err
+	}
+
+	baseURL, err := resolveEndpoint(&cfg)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.callTimeout <= 0 {
+		return nil, fmt.Errorf("semcache: call timeout must be > 0 (got %s)", cfg.callTimeout)
+	}
+	if cfg.getTimeout <= 0 {
+		return nil, fmt.Errorf("semcache: get timeout must be > 0 (got %s)", cfg.getTimeout)
+	}
+	if err := validateRetryPolicy(cfg.retry); err != nil {
+		return nil, err
+	}
+	if cfg.hasHTTP && cfg.httpClient == nil {
+		return nil, fmt.Errorf("semcache: http client must not be nil")
+	}
+
+	return &Client{
+		baseURL:     baseURL,
+		apiKey:      cfg.apiKey,
+		keyring:     cfg.keyring,
+		callTimeout: cfg.callTimeout,
+		getTimeout:  cfg.getTimeout,
+		retry:       cfg.retry,
+		httpClient:  cloneHTTPClientNoRedirect(cfg.httpClient),
+	}, nil
+}
+
+// Endpoint returns the resolved API base URL used by the client.
+func (c *Client) Endpoint() string {
+	return c.baseURL
+}
+
+func validateCacheID(cacheID string) error {
+	if cacheID == "" || strings.TrimSpace(cacheID) != cacheID {
+		return invalidInputError("cache_id must not be empty or have surrounding whitespace", FieldError{
+			Field:   "cache_id",
+			Message: "must not be empty",
+		})
+	}
+	for _, r := range cacheID {
+		if r == '/' || r == '?' || r == '#' || unicode.IsControl(r) {
+			return invalidInputError("cache_id contains invalid characters", FieldError{
+				Field:   "cache_id",
+				Message: "contains invalid characters",
+			})
+		}
+	}
+	return nil
+}
+
+func cachePath(cacheID, action string) string {
+	return "/v1/caches/" + url.PathEscape(cacheID) + "/" + action
+}
+
+func validateThreshold(threshold *float64) error {
+	if threshold == nil {
+		return nil
+	}
+	if math.IsNaN(*threshold) || math.IsInf(*threshold, 0) {
+		return invalidInputError("threshold must be a finite number", FieldError{
+			Field:   "threshold",
+			Message: "must be finite",
+		})
+	}
+	return nil
+}
+
+func validateSetRequest(req SetRequest) error {
+	if req.ExpireInSeconds > 0 && req.ExpireAt != nil {
+		return invalidInputError(
+			"expire_in_seconds and expire_at are mutually exclusive",
+			FieldError{Field: "expire_in_seconds", Message: "cannot be combined with expire_at"},
+			FieldError{Field: "expire_at", Message: "cannot be combined with expire_in_seconds"},
+		)
+	}
+	if req.ExpireAt != nil && req.ExpireAt.IsZero() {
+		return invalidInputError(
+			"expire_at must not be zero",
+			FieldError{Field: "expire_at", Message: "must be a non-zero timestamp"},
+		)
+	}
+
+	condCount := 0
+	if req.OnlyIfNew {
+		condCount++
+	}
+	if req.IfMatch != "" {
+		condCount++
+	}
+	if req.IfRevision >= 1 {
+		condCount++
+	}
+	if condCount > 1 {
+		return invalidInputError(
+			"only_if_new, if_match, and if_revision are mutually exclusive",
+			FieldError{Field: "only_if_new", Message: "at most one conditional precondition may be set"},
+		)
+	}
+	return nil
+}
+
+type wireCandidate struct {
+	Question    string    `json:"question"`
+	Answer      string    `json:"answer"`
+	ETag        string    `json:"etag"`
+	Revision    *uint64   `json:"revision"`
+	Probability float64   `json:"probability"`
+	MatchedBy   MatchedBy `json:"matched_by"`
+}
+
+type wireGetResponse struct {
+	CacheID          string             `json:"cache_id"`
+	Encrypted        bool               `json:"encrypted"`
+	Candidates       []wireCandidate    `json:"candidates"`
+	ThresholdApplied float64            `json:"threshold_applied"`
+	Reason           NoCandidatesReason `json:"reason"`
+}
+
+type wireSetRequest struct {
+	BundleID        string `json:"bundle_id"`
+	BundleVersion   string `json:"bundle_version,omitempty"`
+	Question        string `json:"question"`
+	Answer          string `json:"answer"`
+	AnswerEncrypted *bool  `json:"answer_encrypted,omitempty"`
+	OnlyIfNew       bool   `json:"only_if_new,omitempty"`
+	IfMatch         string `json:"if_match,omitempty"`
+	IfRevision      uint64 `json:"if_revision,omitempty"`
+	ExpireInSeconds uint64 `json:"expire_in_seconds,omitempty"`
+	ExpireAt        string `json:"expire_at,omitempty"`
+}
+
+type wireSetResponse struct {
+	CacheID  string  `json:"cache_id"`
+	Stored   bool    `json:"stored"`
+	ETag     string  `json:"etag"`
+	Revision *uint64 `json:"revision"`
+}
+
+type wireDeleteBundleRequest struct {
+	BundleID string `json:"bundle_id"`
+}
+
+type wireDiffSide struct {
+	BundleVersion string             `json:"bundle_version"`
+	Candidate     *wireCandidate     `json:"candidate"`
+	AnswerDigest  string             `json:"answer_digest"`
+	Reason        NoCandidatesReason `json:"reason"`
+}
+
+type wireDiffResponse struct {
+	CacheID       string       `json:"cache_id"`
+	Encrypted     bool         `json:"encrypted"`
+	Question      string       `json:"question"`
+	Threshold     float64      `json:"threshold"`
+	From          wireDiffSide `json:"from"`
+	To            wireDiffSide `json:"to"`
+	AnswerChanged *bool        `json:"answer_changed"`
+}
+
+type wireEntryRecord struct {
+	ID            string  `json:"id"`
+	BundleID      string  `json:"bundle_id"`
+	BundleVersion string  `json:"bundle_version"`
+	Question      string  `json:"question"`
+	Answer        *string `json:"answer"`
+	AnswerBytes   int     `json:"answer_bytes"`
+	ETag          string  `json:"etag"`
+	Revision      *uint64 `json:"revision"`
+	CreatedAt     string  `json:"created_at"`
+	UpdatedAt     string  `json:"updated_at"`
+	ExpiresAt     string  `json:"expires_at"`
+}
+
+type wireListEntriesResponse struct {
+	CacheID    string            `json:"cache_id"`
+	Encrypted  bool              `json:"encrypted"`
+	Items      []wireEntryRecord `json:"items"`
+	NextCursor string            `json:"next_cursor"`
+}
+
+func decryptAnswerBase64(encoded string, keyring *Keyring, binding AnswerBinding) (string, bool) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	if err != nil {
+		return "", false
+	}
+	plaintext, err := DecryptAnswer(keyring, binding, raw)
+	if err != nil {
+		return "", false
+	}
+	return plaintext, true
+}
+
+func mapWireCandidate(
+	w wireCandidate,
+	encrypted bool,
+	keyring *Keyring,
+	cacheID, bundleID, bundleVersion string,
+) (Candidate, bool) {
+	answer := w.Answer
+	if encrypted && keyring != nil {
+		decrypted, ok := decryptAnswerBase64(answer, keyring, AnswerBinding{
+			CacheID:       cacheID,
+			BundleID:      bundleID,
+			BundleVersion: bundleVersion,
+			Question:      w.Question,
+		})
+		if !ok {
+			return Candidate{}, false
+		}
+		answer = decrypted
+	}
+	rev := uint64(1)
+	if w.Revision != nil {
+		rev = *w.Revision
+	}
+	return Candidate{
+		Question:    w.Question,
+		Answer:      answer,
+		ETag:        w.ETag,
+		Revision:    rev,
+		Probability: w.Probability,
+		MatchedBy:   w.MatchedBy,
+	}, true
+}
+
+// ListRegions calls GET /v1/regions and returns available cache regions and endpoints.
+func (c *Client) ListRegions(ctx context.Context) (*RegionsResponse, error) {
+	var resp RegionsResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/regions", nil, &resp, true, c.callTimeout); err != nil {
+		return nil, err
+	}
+	if resp.Regions == nil {
+		resp.Regions = []RegionInfo{}
+	}
+	return &resp, nil
+}
+
+// Get calls POST /v1/caches/{cache_id}/get to look up semantically or exactly
+// matching cached answers.
+func (c *Client) Get(ctx context.Context, cacheID string, req GetRequest) (*GetResponse, error) {
+	return c.getWithConfig(ctx, cacheID, req, c.keyring, c.callTimeout)
+}
+
+func (c *Client) getWithConfig(
+	ctx context.Context,
+	cacheID string,
+	req GetRequest,
+	keyring *Keyring,
+	timeout time.Duration,
+) (*GetResponse, error) {
+	if err := validateCacheID(cacheID); err != nil {
+		return nil, err
+	}
+	if req.K < 0 {
+		return nil, invalidInputError("k must be >= 0", FieldError{Field: "k", Message: "must be >= 0"})
+	}
+	if err := validateThreshold(req.Threshold); err != nil {
+		return nil, err
+	}
+
+	var wire wireGetResponse
+	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "get"), req, &wire, true, timeout); err != nil {
+		return nil, err
+	}
+
+	effectiveVersion := req.BundleVersion
+	if effectiveVersion == "" {
+		effectiveVersion = DefaultBundleVersion
+	}
+
+	candidates := make([]Candidate, 0, len(wire.Candidates))
+	for _, raw := range wire.Candidates {
+		if mapped, ok := mapWireCandidate(raw, wire.Encrypted, keyring, cacheID, req.BundleID, effectiveVersion); ok {
+			candidates = append(candidates, mapped)
+		}
+	}
+
+	return &GetResponse{
+		CacheID:          wire.CacheID,
+		Encrypted:        wire.Encrypted,
+		Candidates:       candidates,
+		ThresholdApplied: wire.ThresholdApplied,
+		Reason:           wire.Reason,
+	}, nil
+}
+
+// Set calls POST /v1/caches/{cache_id}/set to store a cached answer.
+// If the client has a Keyring configured, the answer is encrypted locally with
+// AES-256-GCM before leaving the process.
+func (c *Client) Set(ctx context.Context, cacheID string, req SetRequest) (*SetResponse, error) {
+	return c.setWithConfig(ctx, cacheID, req, c.keyring)
+}
+
+func (c *Client) setWithConfig(
+	ctx context.Context,
+	cacheID string,
+	req SetRequest,
+	keyring *Keyring,
+) (*SetResponse, error) {
+	if err := validateCacheID(cacheID); err != nil {
+		return nil, err
+	}
+	if err := validateSetRequest(req); err != nil {
+		return nil, err
+	}
+
+	effectiveVersion := req.BundleVersion
+	if effectiveVersion == "" {
+		effectiveVersion = DefaultBundleVersion
+	}
+
+	wireAnswer := req.Answer
+	var answerEncrypted *bool
+	if keyring != nil {
+		payload, err := EncryptAnswer(keyring, AnswerBinding{
+			CacheID:       cacheID,
+			BundleID:      req.BundleID,
+			BundleVersion: effectiveVersion,
+			Question:      req.Question,
+		}, req.Answer)
+		if err != nil {
+			return nil, invalidInputError(fmt.Sprintf("encrypt answer: %v", err))
+		}
+		wireAnswer = base64.StdEncoding.EncodeToString(payload)
+		answerEncrypted = Ptr(true)
+	}
+
+	body := wireSetRequest{
+		BundleID:        req.BundleID,
+		BundleVersion:   req.BundleVersion,
+		Question:        req.Question,
+		Answer:          wireAnswer,
+		AnswerEncrypted: answerEncrypted,
+		OnlyIfNew:       req.OnlyIfNew,
+		IfMatch:         req.IfMatch,
+		IfRevision:      req.IfRevision,
+		ExpireInSeconds: req.ExpireInSeconds,
+	}
+	if req.ExpireAt != nil {
+		body.ExpireAt = req.ExpireAt.UTC().Format(time.RFC3339Nano)
+	}
+
+	isConditional := req.OnlyIfNew || req.IfMatch != "" || req.IfRevision >= 1
+	var wire wireSetResponse
+	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "set"), body, &wire, !isConditional, c.callTimeout); err != nil {
+		return nil, err
+	}
+
+	var rev uint64
+	if wire.Revision != nil {
+		rev = *wire.Revision
+	}
+	return &SetResponse{
+		CacheID:  wire.CacheID,
+		Stored:   wire.Stored,
+		ETag:     wire.ETag,
+		Revision: rev,
+	}, nil
+}
+
+// Delete calls POST /v1/caches/{cache_id}/delete to remove a single cached entry.
+func (c *Client) Delete(ctx context.Context, cacheID string, req DeleteRequest) (*DeleteResponse, error) {
+	if err := validateCacheID(cacheID); err != nil {
+		return nil, err
+	}
+	var resp DeleteResponse
+	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "delete"), req, &resp, true, c.callTimeout); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// DeleteBundle calls POST /v1/caches/{cache_id}/delete-bundle to invalidate
+// all cached entries and versions under bundleID.
+func (c *Client) DeleteBundle(ctx context.Context, cacheID string, bundleID string) (*DeleteBundleResponse, error) {
+	if err := validateCacheID(cacheID); err != nil {
+		return nil, err
+	}
+	var resp DeleteBundleResponse
+	body := wireDeleteBundleRequest{BundleID: bundleID}
+	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "delete-bundle"), body, &resp, true, c.callTimeout); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// Diff calls POST /v1/caches/{cache_id}/diff to compare cached answers for a
+// question across two bundle versions. When the cache is encrypted and a
+// Keyring is configured, both sides are decrypted locally and AnswerChanged is
+// recomputed from the decrypted answers.
+func (c *Client) Diff(ctx context.Context, cacheID string, req DiffRequest) (*DiffResponse, error) {
+	return c.diffWithConfig(ctx, cacheID, req, c.keyring)
+}
+
+func (c *Client) diffWithConfig(
+	ctx context.Context,
+	cacheID string,
+	req DiffRequest,
+	keyring *Keyring,
+) (*DiffResponse, error) {
+	if err := validateCacheID(cacheID); err != nil {
+		return nil, err
+	}
+	if err := validateThreshold(req.Threshold); err != nil {
+		return nil, err
+	}
+
+	var wire wireDiffResponse
+	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "diff"), req, &wire, true, c.callTimeout); err != nil {
+		return nil, err
+	}
+
+	mapSide := func(side wireDiffSide, fallbackVer string) DiffSide {
+		ver := side.BundleVersion
+		if ver == "" {
+			ver = fallbackVer
+		}
+		var cand *Candidate
+		if side.Candidate != nil {
+			if mapped, ok := mapWireCandidate(*side.Candidate, wire.Encrypted, keyring, cacheID, req.BundleID, ver); ok {
+				cand = &mapped
+			}
+		}
+		return DiffSide{
+			BundleVersion: side.BundleVersion,
+			Candidate:     cand,
+			AnswerDigest:  side.AnswerDigest,
+			Reason:        side.Reason,
+		}
+	}
+
+	fromSide := mapSide(wire.From, req.FromVersion)
+	toSide := mapSide(wire.To, req.ToVersion)
+
+	answerChanged := wire.AnswerChanged
+	if wire.Encrypted && keyring != nil {
+		if fromSide.Candidate != nil && toSide.Candidate != nil {
+			changed := fromSide.Candidate.Answer != toSide.Candidate.Answer
+			answerChanged = &changed
+		} else {
+			answerChanged = nil
+		}
+	}
+
+	return &DiffResponse{
+		CacheID:       wire.CacheID,
+		Encrypted:     wire.Encrypted,
+		Question:      wire.Question,
+		Threshold:     wire.Threshold,
+		From:          fromSide,
+		To:            toSide,
+		AnswerChanged: answerChanged,
+	}, nil
+}
+
+// ListEntries calls POST /v1/caches/{cache_id}/entries to return one page of
+// active cache entries.
+func (c *Client) ListEntries(ctx context.Context, cacheID string, req ListEntriesRequest) (*ListEntriesResponse, error) {
+	return c.listEntriesWithConfig(ctx, cacheID, req, c.keyring)
+}
+
+func (c *Client) listEntriesWithConfig(
+	ctx context.Context,
+	cacheID string,
+	req ListEntriesRequest,
+	keyring *Keyring,
+) (*ListEntriesResponse, error) {
+	if err := validateCacheID(cacheID); err != nil {
+		return nil, err
+	}
+	if req.Limit < 0 {
+		return nil, invalidInputError("limit must be >= 0", FieldError{Field: "limit", Message: "must be >= 0"})
+	}
+
+	var wire wireListEntriesResponse
+	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "entries"), req, &wire, true, c.callTimeout); err != nil {
+		return nil, err
+	}
+
+	items := make([]EntryRecord, 0, len(wire.Items))
+	for _, raw := range wire.Items {
+		answer := raw.Answer
+		if wire.Encrypted && keyring != nil && answer != nil {
+			if decrypted, ok := decryptAnswerBase64(*answer, keyring, AnswerBinding{
+				CacheID:       cacheID,
+				BundleID:      raw.BundleID,
+				BundleVersion: raw.BundleVersion,
+				Question:      raw.Question,
+			}); ok {
+				answer = &decrypted
+			} else {
+				answer = nil
+			}
+		}
+		rev := uint64(1)
+		if raw.Revision != nil {
+			rev = *raw.Revision
+		}
+		items = append(items, EntryRecord{
+			ID:            raw.ID,
+			BundleID:      raw.BundleID,
+			BundleVersion: raw.BundleVersion,
+			Question:      raw.Question,
+			Answer:        answer,
+			AnswerBytes:   raw.AnswerBytes,
+			ETag:          raw.ETag,
+			Revision:      rev,
+			CreatedAt:     raw.CreatedAt,
+			UpdatedAt:     raw.UpdatedAt,
+			ExpiresAt:     raw.ExpiresAt,
+		})
+	}
+
+	return &ListEntriesResponse{
+		CacheID:    wire.CacheID,
+		Encrypted:  wire.Encrypted,
+		Items:      items,
+		NextCursor: wire.NextCursor,
+	}, nil
+}
+
+// ListBundles calls POST /v1/caches/{cache_id}/bundles to return one page of
+// active bundle summaries.
+func (c *Client) ListBundles(ctx context.Context, cacheID string, req ListBundlesRequest) (*Page[BundleSummaryRecord], error) {
+	if err := validateCacheID(cacheID); err != nil {
+		return nil, err
+	}
+	if req.Limit < 0 {
+		return nil, invalidInputError("limit must be >= 0", FieldError{Field: "limit", Message: "must be >= 0"})
+	}
+
+	var page Page[BundleSummaryRecord]
+	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "bundles"), req, &page, true, c.callTimeout); err != nil {
+		return nil, err
+	}
+	if page.Items == nil {
+		page.Items = []BundleSummaryRecord{}
+	}
+	return &page, nil
+}
+
+// BundleVersions calls POST /v1/caches/{cache_id}/versions to return one page
+// of recorded versions for a bundle.
+func (c *Client) BundleVersions(ctx context.Context, cacheID string, req VersionsRequest) (*Page[BundleVersionRecord], error) {
+	if err := validateCacheID(cacheID); err != nil {
+		return nil, err
+	}
+	if req.Limit < 0 {
+		return nil, invalidInputError("limit must be >= 0", FieldError{Field: "limit", Message: "must be >= 0"})
+	}
+
+	var page Page[BundleVersionRecord]
+	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "versions"), req, &page, true, c.callTimeout); err != nil {
+		return nil, err
+	}
+	if page.Items == nil {
+		page.Items = []BundleVersionRecord{}
+	}
+	return &page, nil
+}
