@@ -1,5 +1,9 @@
 # Semcache Go SDK
 
+[![CI](https://github.com/semcache-io/semcache-go/actions/workflows/ci.yml/badge.svg)](https://github.com/semcache-io/semcache-go/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/semcache-io/semcache-go.svg)](https://pkg.go.dev/github.com/semcache-io/semcache-go)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Official, zero-dependency Go SDK for [Semcache](https://semcache.io) — semantic and exact response caching for LLM, RAG, and AI agent workloads.
 
 - **Zero external dependencies** — built exclusively on the Go 1.24+ standard library (`net/http`, `crypto/aes`, `crypto/cipher`, `crypto/hkdf`, `iter`, `context`).
@@ -12,7 +16,24 @@ Official, zero-dependency Go SDK for [Semcache](https://semcache.io) — semanti
 Requires **Go 1.24** or newer.
 
 ```bash
-go get github.com/semcache-io/semcache-go
+go get github.com/semcache-io/semcache-go@latest
+```
+
+## Copyable Prompt for Your AI Coding Agent
+
+Paste this into Claude Code, Cursor, Codex, or your coding agent to integrate `semcache-go` cleanly into a Go service:
+
+```text
+Integrate the official Semcache Go SDK (`github.com/semcache-io/semcache-go`, package `semcache`) to cache our repetitive LLM/RAG answers:
+
+1. Add `github.com/semcache-io/semcache-go@latest` (zero external dependencies, Go 1.24+).
+2. Read `SEMCACHE_API_KEY` and `SEMCACHE_CACHE_ID` from environment variables (and optional `SEMCACHE_REGION` or `SEMCACHE_ENCRYPTION_KEY`); never hardcode keys.
+3. Construct one shared `*semcache.Client` with `semcache.NewClient(semcache.WithAPIKey(...))`, bind a `*semcache.Cache` via `client.Cache(cacheID, semcache.WithDefaultTTL(...))`, and scope documents with `cache.Bundle(bundleID, bundleVersion)`.
+4. Wrap our LLM call with `bundle.GetOrSet(ctx, question, func(ctx context.Context) (semcache.ProducedAnswer, error) { ... })` so cache hits return immediately and transient errors fail open to the producer callback.
+5. For RAG or document Q&A, compute a deterministic version with `semcache.BundleVersion([]semcache.BundlePart{...})` whenever source documents change instead of overwriting old versions in place.
+6. Set `Uncacheable: true` on `semcache.ProducedAnswer` for errors, fallback text, or user-private data that must not be shared across callers.
+7. Respect SDK invariants: pass either `WithRegion` or `WithEndpoint` (never both), and either `ExpireInSeconds` or `ExpireAt` (never both). Inspect `*semcache.Error` with `errors.As` and do not swallow `ErrorUnauthorized`, `ErrorForbidden`, or `ErrorWrongRegion`.
+8. Add tests covering hit, miss + store, `Uncacheable: true`, and graceful degradation, then run `go test -race ./...`.
 ```
 
 ## Quickstart
@@ -195,6 +216,18 @@ gofmt -l .
 go vet ./...
 go test -race -v ./...
 ```
+
+## Official Semcache Packages
+
+| Package | Registry | Repo |
+|---|---|---|
+| TypeScript SDK (`@semcache/sdk`) | [npm](https://www.npmjs.com/package/@semcache/sdk) | [semcache-io/semcache-typescript](https://github.com/semcache-io/semcache-typescript) |
+| Python SDK (`semcache-sdk`) | [PyPI](https://pypi.org/project/semcache-sdk/) | [semcache-io/semcache-python](https://github.com/semcache-io/semcache-python) |
+| Rust SDK (`semcache-sdk`) | [crates.io](https://crates.io/crates/semcache-sdk) | [semcache-io/semcache-rust](https://github.com/semcache-io/semcache-rust) |
+| Go SDK (`semcache-go`) | [pkg.go.dev](https://pkg.go.dev/github.com/semcache-io/semcache-go) | [semcache-io/semcache-go](https://github.com/semcache-io/semcache-go) |
+| MCP Server (`@semcache/mcp`) | [npm](https://www.npmjs.com/package/@semcache/mcp) | [semcache-io/semcache-mcp](https://github.com/semcache-io/semcache-mcp) |
+
+Documentation: [semcache.io/docs](https://semcache.io/docs)
 
 ## License
 
