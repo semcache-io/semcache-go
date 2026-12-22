@@ -64,6 +64,19 @@ func (c *Client) doJSON(
 	retryable bool,
 	timeout time.Duration,
 ) error {
+	return c.doJSONForCache(ctx, "", method, path, reqBody, out, retryable, timeout)
+}
+
+func (c *Client) doJSONForCache(
+	ctx context.Context,
+	cacheID string,
+	method string,
+	path string,
+	reqBody any,
+	out any,
+	retryable bool,
+	timeout time.Duration,
+) error {
 	if ctx == nil {
 		return invalidInputError("context must not be nil")
 	}
@@ -82,7 +95,14 @@ func (c *Client) doJSON(
 		}
 	}
 
-	urlStr := c.baseURL + path
+	activeBaseURL := c.baseURL
+	if c.followRegionRedirects && cacheID != "" {
+		if cached, ok := c.lookupRegionEndpoint(cacheID); ok {
+			activeBaseURL = cached
+		}
+	}
+	followedRegionRedirect := false
+
 	deadline := time.Now().Add(timeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
@@ -96,7 +116,7 @@ func (c *Client) doJSON(
 		maxAttempts = c.retry.MaxAttempts
 	}
 
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
+	for attempt := 1; attempt <= maxAttempts; {
 		if err := ctx.Err(); err != nil {
 			return &Error{
 				Kind:   ErrorDeadlineExceeded,
@@ -118,7 +138,7 @@ func (c *Client) doJSON(
 		if payload != nil {
 			bodyReader = bytes.NewReader(payload)
 		}
-		httpReq, err := http.NewRequestWithContext(callCtx, method, urlStr, bodyReader)
+		httpReq, err := http.NewRequestWithContext(callCtx, method, activeBaseURL+path, bodyReader)
 		if err != nil {
 			return &Error{
 				Kind:   ErrorInvalidInput,
@@ -220,6 +240,19 @@ func (c *Client) doJSON(
 			}
 		}
 
+		if apiErr.Kind == ErrorWrongRegion && c.followRegionRedirects && cacheID != "" {
+			if !followedRegionRedirect && apiErr.Endpoint != "" {
+				if trusted, ok := resolveTrustedRedirectEndpoint(apiErr.Endpoint, c.baseURL); ok && trusted != activeBaseURL {
+					followedRegionRedirect = true
+					activeBaseURL = trusted
+					c.rememberRegionEndpoint(cacheID, trusted)
+					continue
+				}
+			}
+			c.forgetRegionEndpoint(cacheID)
+			return apiErr
+		}
+
 		if attempt >= maxAttempts || !retryable || !apiErr.IsRetryable() {
 			return apiErr
 		}
@@ -246,6 +279,7 @@ func (c *Client) doJSON(
 				return apiErr
 			}
 		}
+		attempt++
 	}
 
 	return &Error{

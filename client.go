@@ -7,20 +7,28 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
 
-// Client is a low-level Semcache API client. It is immutable after creation
-// and safe for concurrent use by multiple goroutines.
+const maxRegionCacheEntries = 1024
+
+// Client is a low-level Semcache API client. It is safe for concurrent use by
+// multiple goroutines.
 type Client struct {
-	baseURL     string
-	apiKey      string
-	keyring     *Keyring
-	callTimeout time.Duration
-	getTimeout  time.Duration
-	retry       RetryPolicy
-	httpClient  *http.Client
+	baseURL               string
+	apiKey                string
+	keyring               *Keyring
+	callTimeout           time.Duration
+	getTimeout            time.Duration
+	retry                 RetryPolicy
+	followRegionRedirects bool
+	httpClient            *http.Client
+
+	regionMu        sync.RWMutex
+	regionEndpoints map[string]string
+	regionOrder     []string
 }
 
 // NewClient constructs a new Semcache API client using functional options.
@@ -61,14 +69,54 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 	}
 
 	return &Client{
-		baseURL:     baseURL,
-		apiKey:      cfg.apiKey,
-		keyring:     cfg.keyring,
-		callTimeout: cfg.callTimeout,
-		getTimeout:  cfg.getTimeout,
-		retry:       cfg.retry,
-		httpClient:  cloneHTTPClientNoRedirect(cfg.httpClient),
+		baseURL:               baseURL,
+		apiKey:                cfg.apiKey,
+		keyring:               cfg.keyring,
+		callTimeout:           cfg.callTimeout,
+		getTimeout:            cfg.getTimeout,
+		retry:                 cfg.retry,
+		followRegionRedirects: cfg.followRegionRedirects,
+		httpClient:            cloneHTTPClientNoRedirect(cfg.httpClient),
+		regionEndpoints:       make(map[string]string),
 	}, nil
+}
+
+func (c *Client) lookupRegionEndpoint(cacheID string) (string, bool) {
+	c.regionMu.RLock()
+	ep, ok := c.regionEndpoints[cacheID]
+	c.regionMu.RUnlock()
+	return ep, ok
+}
+
+func (c *Client) rememberRegionEndpoint(cacheID, endpoint string) {
+	c.regionMu.Lock()
+	defer c.regionMu.Unlock()
+	if _, exists := c.regionEndpoints[cacheID]; exists {
+		c.regionEndpoints[cacheID] = endpoint
+		return
+	}
+	if len(c.regionEndpoints) >= maxRegionCacheEntries && len(c.regionOrder) > 0 {
+		oldest := c.regionOrder[0]
+		c.regionOrder = c.regionOrder[1:]
+		delete(c.regionEndpoints, oldest)
+	}
+	c.regionEndpoints[cacheID] = endpoint
+	c.regionOrder = append(c.regionOrder, cacheID)
+}
+
+func (c *Client) forgetRegionEndpoint(cacheID string) {
+	c.regionMu.Lock()
+	defer c.regionMu.Unlock()
+	if _, exists := c.regionEndpoints[cacheID]; !exists {
+		return
+	}
+	delete(c.regionEndpoints, cacheID)
+	for i, id := range c.regionOrder {
+		if id == cacheID {
+			c.regionOrder = append(c.regionOrder[:i], c.regionOrder[i+1:]...)
+			break
+		}
+	}
 }
 
 // Endpoint returns the resolved API base URL used by the client.
@@ -287,7 +335,7 @@ func (c *Client) getWithConfig(
 	}
 
 	var wire wireGetResponse
-	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "get"), req, &wire, true, timeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "get"), req, &wire, true, timeout); err != nil {
 		return nil, err
 	}
 
@@ -369,7 +417,7 @@ func (c *Client) setWithConfig(
 
 	isConditional := req.OnlyIfNew || req.IfMatch != "" || req.IfRevision >= 1
 	var wire wireSetResponse
-	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "set"), body, &wire, !isConditional, c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "set"), body, &wire, !isConditional, c.callTimeout); err != nil {
 		return nil, err
 	}
 
@@ -391,7 +439,7 @@ func (c *Client) Delete(ctx context.Context, cacheID string, req DeleteRequest) 
 		return nil, err
 	}
 	var resp DeleteResponse
-	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "delete"), req, &resp, true, c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "delete"), req, &resp, true, c.callTimeout); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -405,7 +453,7 @@ func (c *Client) DeleteBundle(ctx context.Context, cacheID string, bundleID stri
 	}
 	var resp DeleteBundleResponse
 	body := wireDeleteBundleRequest{BundleID: bundleID}
-	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "delete-bundle"), body, &resp, true, c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "delete-bundle"), body, &resp, true, c.callTimeout); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -430,7 +478,7 @@ func (c *Client) diffWithConfig(
 	}
 
 	var wire wireDiffResponse
-	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "diff"), req, &wire, true, c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "diff"), req, &wire, true, c.callTimeout); err != nil {
 		return nil, err
 	}
 
@@ -496,7 +544,7 @@ func (c *Client) listEntriesWithConfig(
 	}
 
 	var wire wireListEntriesResponse
-	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "entries"), req, &wire, true, c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "entries"), req, &wire, true, c.callTimeout); err != nil {
 		return nil, err
 	}
 
@@ -553,7 +601,7 @@ func (c *Client) ListBundles(ctx context.Context, cacheID string, req ListBundle
 	}
 
 	var page Page[BundleSummaryRecord]
-	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "bundles"), req, &page, true, c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "bundles"), req, &page, true, c.callTimeout); err != nil {
 		return nil, err
 	}
 	if page.Items == nil {
@@ -573,7 +621,7 @@ func (c *Client) BundleVersions(ctx context.Context, cacheID string, req Version
 	}
 
 	var page Page[BundleVersionRecord]
-	if err := c.doJSON(ctx, http.MethodPost, cachePath(cacheID, "versions"), req, &page, true, c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "versions"), req, &page, true, c.callTimeout); err != nil {
 		return nil, err
 	}
 	if page.Items == nil {

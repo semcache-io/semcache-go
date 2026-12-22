@@ -769,8 +769,8 @@ func TestShouldDecode421WrongRegionAndProblemDetails(t *testing.T) {
 }
 
 func TestShouldNeverEmitThresholdInGetAndDiffJSONPayloads(t *testing.T) {
-	if Version != "0.2.0" {
-		t.Fatalf("Version = %q, want %q", Version, "0.2.0")
+	if Version != "0.3.0" {
+		t.Fatalf("Version = %q, want %q", Version, "0.3.0")
 	}
 
 	getJSON, err := json.Marshal(GetRequest{
@@ -810,8 +810,8 @@ func TestShouldNeverEmitThresholdInGetAndDiffJSONPayloads(t *testing.T) {
 
 	var seenGet, seenDiff int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("User-Agent"); got != "semcache-go/0.2.0" {
-			t.Errorf("User-Agent = %q, want semcache-go/0.2.0", got)
+		if got := r.Header.Get("User-Agent"); got != "semcache-go/0.3.0" {
+			t.Errorf("User-Agent = %q, want semcache-go/0.3.0", got)
 		}
 		body, _ := io.ReadAll(r.Body)
 		var payload map[string]any
@@ -870,5 +870,154 @@ func TestShouldNeverEmitThresholdInGetAndDiffJSONPayloads(t *testing.T) {
 
 	if seenGet != 2 || seenDiff != 2 {
 		t.Fatalf("expected 2 /get and 2 /diff calls, got /get=%d /diff=%d", seenGet, seenDiff)
+	}
+}
+
+func TestShouldFollowVerified421RegionRedirectsAndCachePerCacheID(t *testing.T) {
+	ctx := context.Background()
+	var targetHits, globalHits int
+
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits++
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/set") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id": testCacheID,
+				"stored":   true,
+				"etag":     strings.Repeat("ee", 32),
+				"revision": 1,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"cache_id":   testCacheID,
+			"encrypted":  false,
+			"candidates": []any{},
+			"reason":     "no_entries",
+		})
+	}))
+	defer targetSrv.Close()
+
+	globalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		globalHits++
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusMisdirectedRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":   421,
+			"kind":     "wrong_region",
+			"detail":   "Hosted in eu-central-1",
+			"region":   "eu-central-1",
+			"endpoint": targetSrv.URL + "/",
+		})
+	}))
+	defer globalSrv.Close()
+
+	c, err := NewClient(
+		WithEndpoint(globalSrv.URL),
+		WithAPIKey("semc_test"),
+		WithFollowRegionRedirects(true),
+		WithRetryPolicy(RetryPolicy{MaxAttempts: 1}),
+		WithHTTPClient(globalSrv.Client()),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	if _, err := c.Get(ctx, testCacheID, GetRequest{BundleID: "b1", Question: "Q?"}); err != nil {
+		t.Fatalf("Get with 421 redirect: %v", err)
+	}
+	// Second call (conditional Set with retryable=false) goes directly to cached regional server.
+	setRes, err := c.Set(ctx, testCacheID, SetRequest{
+		BundleID:  "b1",
+		Question:  "Q?",
+		Answer:    "A",
+		OnlyIfNew: true,
+	})
+	if err != nil || !setRes.Stored {
+		t.Fatalf("Set on cached regional endpoint failed: res=%+v err=%v", setRes, err)
+	}
+	if globalHits != 1 || targetHits != 2 {
+		t.Fatalf("expected globalHits=1 targetHits=2, got global=%d target=%d", globalHits, targetHits)
+	}
+}
+
+func TestShouldRejectUntrusted421RedirectTargetsAndPreventLoops(t *testing.T) {
+	// Verify production/staging host allowlist strictly blocks untrusted redirects & downgrades.
+	validCases := [][3]string{
+		{"https://eu-central-1.api.semcache.io/", "https://api.semcache.io", "https://eu-central-1.api.semcache.io"},
+		{"https://us-east-1.api.staging.semcache.io", "https://api.staging.semcache.io", "https://us-east-1.api.staging.semcache.io"},
+	}
+	for _, tc := range validCases {
+		got, ok := resolveTrustedRedirectEndpoint(tc[0], tc[1])
+		if !ok || got != tc[2] {
+			t.Fatalf("expected trusted redirect %q from %q -> %q, got (%q, %v)", tc[0], tc[1], tc[2], got, ok)
+		}
+	}
+
+	invalidTargets := []string{
+		"https://evil.example.com",
+		"https://api.semcache.io.evil.com",
+		"http://eu-central-1.api.semcache.io",
+		"https://user:pass@eu-central-1.api.semcache.io",
+		"https://eu-central-1.api.semcache.io:8443",
+		"https://eu-central-1.api.semcache.io/extra",
+		"https://eu-central-1.api.staging.semcache.io",
+	}
+	for _, bad := range invalidTargets {
+		if got, ok := resolveTrustedRedirectEndpoint(bad, "https://api.semcache.io"); ok {
+			t.Fatalf("expected untrusted redirect %q to be rejected, got %q", bad, got)
+		}
+	}
+
+	// Single-hop loop guard over real HTTP servers.
+	ctx := context.Background()
+	var hitsA, hitsB int
+	var srvA, srvB *httptest.Server
+	srvB = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitsB++
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusMisdirectedRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":   421,
+			"kind":     "wrong_region",
+			"detail":   "Loop back",
+			"endpoint": srvA.URL,
+		})
+	}))
+	defer srvB.Close()
+	srvA = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitsA++
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusMisdirectedRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":   421,
+			"kind":     "wrong_region",
+			"detail":   "Try B",
+			"endpoint": srvB.URL,
+		})
+	}))
+	defer srvA.Close()
+
+	c, err := NewClient(
+		WithEndpoint(srvA.URL),
+		WithAPIKey("semc_test"),
+		WithFollowRegionRedirects(true),
+		WithHTTPClient(srvA.Client()),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	_, err = c.Set(ctx, testCacheID, SetRequest{
+		BundleID:  "b1",
+		Question:  "Q?",
+		Answer:    "A",
+		OnlyIfNew: true,
+	})
+	var se *Error
+	if !errors.As(err, &se) || se.Kind != ErrorWrongRegion {
+		t.Fatalf("expected 421 wrong_region on loop, got %v", err)
+	}
+	if hitsA != 1 || hitsB != 1 {
+		t.Fatalf("expected exactly 1 hop (hitsA=1, hitsB=1), got hitsA=%d hitsB=%d", hitsA, hitsB)
 	}
 }

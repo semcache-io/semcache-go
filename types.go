@@ -11,7 +11,7 @@ const (
 	DefaultBundleVersion = "default"
 
 	// Version is the semantic version of this SDK.
-	Version = "0.2.0"
+	Version = "0.3.0"
 )
 
 // Default timing and retry constants.

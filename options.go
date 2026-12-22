@@ -10,18 +10,19 @@ import (
 )
 
 type clientConfig struct {
-	endpoint    string
-	hasEndpoint bool
-	region      string
-	hasRegion   bool
-	apiKey      string
-	keyring     *Keyring
-	callTimeout time.Duration
-	getTimeout  time.Duration
-	retry       RetryPolicy
-	httpClient  *http.Client
-	hasHTTP     bool
-	err         error
+	endpoint              string
+	hasEndpoint           bool
+	region                string
+	hasRegion             bool
+	apiKey                string
+	keyring               *Keyring
+	callTimeout           time.Duration
+	getTimeout            time.Duration
+	retry                 RetryPolicy
+	followRegionRedirects bool
+	httpClient            *http.Client
+	hasHTTP               bool
+	err                   error
 }
 
 // ClientOption configures a Client created with NewClient.
@@ -84,6 +85,16 @@ func WithRetryPolicy(policy RetryPolicy) ClientOption {
 	}
 }
 
+// WithFollowRegionRedirects opts into automatically following verified HTTP 421
+// (wrong_region) responses (at most once per call) and caching the resolved
+// regional endpoint per cache ID on this Client. Defaults to false so misrouted
+// single-region clients fail loudly unless opted in.
+func WithFollowRegionRedirects(follow bool) ClientOption {
+	return func(cfg *clientConfig) {
+		cfg.followRegionRedirects = follow
+	}
+}
+
 // WithHTTPClient sets the underlying HTTP client transport.
 // The provided client is shallow-copied and its CheckRedirect is configured to
 // reject redirects (http.ErrUseLastResponse) so bearer tokens are never leaked.
@@ -137,6 +148,63 @@ func isValidRegionSlug(region string) bool {
 		}
 	}
 	return true
+}
+
+func isLoopbackHost(host string) bool {
+	lower := strings.ToLower(host)
+	return lower == "localhost" || lower == "127.0.0.1" || lower == "::1"
+}
+
+func trustedRegionApex(host string) string {
+	lower := strings.ToLower(host)
+	for _, apex := range []string{"api.semcache.io", "api.staging.semcache.io"} {
+		if lower == apex {
+			return apex
+		}
+		suffix := "." + apex
+		if strings.HasSuffix(lower, suffix) {
+			prefix := strings.TrimSuffix(lower, suffix)
+			if isValidRegionSlug(prefix) {
+				return apex
+			}
+		}
+	}
+	return ""
+}
+
+func resolveTrustedRedirectEndpoint(candidate, configuredBaseURL string) (string, bool) {
+	target, err := url.Parse(strings.TrimSpace(candidate))
+	if err != nil {
+		return "", false
+	}
+	configured, err := url.Parse(strings.TrimSpace(configuredBaseURL))
+	if err != nil {
+		return "", false
+	}
+	if target.Scheme == "" || target.Host == "" || configured.Host == "" {
+		return "", false
+	}
+	if target.User != nil || target.RawQuery != "" || target.Fragment != "" {
+		return "", false
+	}
+	if target.Path != "" && target.Path != "/" {
+		return "", false
+	}
+	if isLoopbackHost(configured.Hostname()) {
+		if target.Scheme != configured.Scheme || !isLoopbackHost(target.Hostname()) {
+			return "", false
+		}
+		return target.Scheme + "://" + target.Host, true
+	}
+	if target.Scheme != "https" || target.Port() != "" {
+		return "", false
+	}
+	configuredApex := trustedRegionApex(configured.Hostname())
+	targetApex := trustedRegionApex(target.Hostname())
+	if configuredApex == "" || configuredApex != targetApex {
+		return "", false
+	}
+	return "https://" + strings.ToLower(target.Hostname()), true
 }
 
 func regionalEndpoint(region string) (string, error) {

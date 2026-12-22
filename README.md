@@ -191,6 +191,15 @@ if errors.As(err, &se) {
 
 Discover available regions and endpoints with `client.ListRegions(ctx)`.
 
+For multi-region applications connecting through the global endpoint (`https://api.semcache.io`), opt in with `semcache.WithFollowRegionRedirects(true)` to automatically follow verified regional `421` redirects (at most once per call) and cache the resolved endpoint per `cacheID` on the client:
+
+```go
+client, err := semcache.NewClient(
+	semcache.WithAPIKey(os.Getenv("SEMCACHE_API_KEY")),
+	semcache.WithFollowRegionRedirects(true),
+)
+```
+
 ## Low-Level Plumbing API
 
 `*Client` directly exposes all 9 public endpoints with full `context.Context` support:
