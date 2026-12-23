@@ -335,7 +335,7 @@ func (c *Client) getWithConfig(
 	}
 
 	var wire wireGetResponse
-	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "get"), req, &wire, true, timeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "get"), req, &wire, true, "", timeout); err != nil {
 		return nil, err
 	}
 
@@ -417,7 +417,7 @@ func (c *Client) setWithConfig(
 
 	isConditional := req.OnlyIfNew || req.IfMatch != "" || req.IfRevision >= 1
 	var wire wireSetResponse
-	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "set"), body, &wire, !isConditional, c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "set"), body, &wire, !isConditional, newIdempotencyKey(), c.callTimeout); err != nil {
 		return nil, err
 	}
 
@@ -439,7 +439,7 @@ func (c *Client) Delete(ctx context.Context, cacheID string, req DeleteRequest) 
 		return nil, err
 	}
 	var resp DeleteResponse
-	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "delete"), req, &resp, true, c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "delete"), req, &resp, true, newIdempotencyKey(), c.callTimeout); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -453,7 +453,7 @@ func (c *Client) DeleteBundle(ctx context.Context, cacheID string, bundleID stri
 	}
 	var resp DeleteBundleResponse
 	body := wireDeleteBundleRequest{BundleID: bundleID}
-	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "delete-bundle"), body, &resp, true, c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "delete-bundle"), body, &resp, true, newIdempotencyKey(), c.callTimeout); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -478,7 +478,7 @@ func (c *Client) diffWithConfig(
 	}
 
 	var wire wireDiffResponse
-	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "diff"), req, &wire, true, c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "diff"), req, &wire, true, "", c.callTimeout); err != nil {
 		return nil, err
 	}
 
@@ -544,7 +544,7 @@ func (c *Client) listEntriesWithConfig(
 	}
 
 	var wire wireListEntriesResponse
-	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "entries"), req, &wire, true, c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "entries"), req, &wire, true, "", c.callTimeout); err != nil {
 		return nil, err
 	}
 
@@ -601,7 +601,7 @@ func (c *Client) ListBundles(ctx context.Context, cacheID string, req ListBundle
 	}
 
 	var page Page[BundleSummaryRecord]
-	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "bundles"), req, &page, true, c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "bundles"), req, &page, true, "", c.callTimeout); err != nil {
 		return nil, err
 	}
 	if page.Items == nil {
@@ -621,7 +621,7 @@ func (c *Client) BundleVersions(ctx context.Context, cacheID string, req Version
 	}
 
 	var page Page[BundleVersionRecord]
-	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "versions"), req, &page, true, c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "versions"), req, &page, true, "", c.callTimeout); err != nil {
 		return nil, err
 	}
 	if page.Items == nil {

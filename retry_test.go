@@ -6,12 +6,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-func TestShouldRetryOn429And503And504AndTransientNetworkErrors(t *testing.T) {
+func TestShouldRetryOn429And503AndTransientNetworkErrors(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("retries_503_then_succeeds", func(t *testing.T) {
@@ -165,34 +166,115 @@ func TestShouldRetryOn429And503And504AndTransientNetworkErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("retries_504_gateway_timeout", func(t *testing.T) {
-		var attempts atomic.Int32
+	t.Run("does_not_retry_504_or_408_and_maps_422_to_invalid_input", func(t *testing.T) {
+		cases := []struct {
+			status     int
+			kind       ErrorKind
+			degradable bool
+		}{
+			{http.StatusGatewayTimeout, ErrorDeadlineExceeded, true},
+			{http.StatusRequestTimeout, ErrorDeadlineExceeded, true},
+			{http.StatusUnprocessableEntity, ErrorInvalidInput, false},
+		}
+		for _, tc := range cases {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				w.WriteHeader(tc.status)
+			}))
+
+			c := newTestClient(t, srv, WithRetryPolicy(RetryPolicy{
+				MaxAttempts:    3,
+				InitialBackoff: 5 * time.Millisecond,
+				MaxBackoff:     10 * time.Millisecond,
+			}))
+			_, err := c.Set(ctx, testCacheID, SetRequest{BundleID: "b", Question: "q", Answer: "a"})
+			srv.Close()
+
+			var se *Error
+			if !errors.As(err, &se) {
+				t.Fatalf("status %d: expected *Error, got %v", tc.status, err)
+			}
+			if se.Kind != tc.kind || se.Status != tc.status {
+				t.Fatalf("status %d: got kind=%s status=%d, want kind=%s", tc.status, se.Kind, se.Status, tc.kind)
+			}
+			if se.IsRetryable() {
+				t.Fatalf("status %d: IsRetryable() = true, want false", tc.status)
+			}
+			if se.IsDegradable() != tc.degradable {
+				t.Fatalf("status %d: IsDegradable() = %v, want %v", tc.status, se.IsDegradable(), tc.degradable)
+			}
+			if attempts.Load() != 1 {
+				t.Fatalf("status %d: attempts = %d, want 1", tc.status, attempts.Load())
+			}
+		}
+	})
+
+	t.Run("sends_stable_idempotency_key_across_mutation_retries", func(t *testing.T) {
+		var mu sync.Mutex
+		seen := map[string][]string{}
+		var failNext atomic.Bool
+
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if attempts.Add(1) == 1 {
-				w.WriteHeader(http.StatusGatewayTimeout)
+			key := r.Header.Get("Idempotency-Key")
+			mu.Lock()
+			seen[r.URL.Path] = append(seen[r.URL.Path], key)
+			mu.Unlock()
+
+			if failNext.Swap(false) {
+				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/v1/caches/"+testCacheID+"/set" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"cache_id": testCacheID,
+					"stored":   true,
+					"etag":     "e1",
+					"revision": 1,
+				})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"cache_id": testCacheID,
-				"stored":   true,
-				"etag":     "e1",
-				"revision": 1,
+				"deleted":  true,
 			})
 		}))
 		defer srv.Close()
 
 		c := newTestClient(t, srv, WithRetryPolicy(RetryPolicy{
-			MaxAttempts:    2,
+			MaxAttempts:    3,
 			InitialBackoff: 5 * time.Millisecond,
 			MaxBackoff:     10 * time.Millisecond,
 		}))
-		res, err := c.Set(ctx, testCacheID, SetRequest{BundleID: "b", Question: "q", Answer: "a"})
-		if err != nil || !res.Stored {
-			t.Fatalf("Set: res=%+v err=%v", res, err)
+
+		failNext.Store(true)
+		if _, err := c.Set(ctx, testCacheID, SetRequest{BundleID: "b", Question: "q1", Answer: "a1"}); err != nil {
+			t.Fatalf("Set #1: %v", err)
 		}
-		if attempts.Load() != 2 {
-			t.Fatalf("attempts = %d, want 2", attempts.Load())
+		if _, err := c.Set(ctx, testCacheID, SetRequest{BundleID: "b", Question: "q2", Answer: "a2"}); err != nil {
+			t.Fatalf("Set #2: %v", err)
+		}
+		failNext.Store(true)
+		if _, err := c.Delete(ctx, testCacheID, DeleteRequest{BundleID: "b", Question: "q1"}); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		failNext.Store(true)
+		if _, err := c.DeleteBundle(ctx, testCacheID, "b"); err != nil {
+			t.Fatalf("DeleteBundle: %v", err)
+		}
+
+		setKeys := seen["/v1/caches/"+testCacheID+"/set"]
+		if len(setKeys) != 3 || setKeys[0] == "" || setKeys[0] != setKeys[1] || setKeys[2] == "" || setKeys[2] == setKeys[0] {
+			t.Fatalf("unexpected Set Idempotency-Key sequence: %#v", setKeys)
+		}
+		delKeys := seen["/v1/caches/"+testCacheID+"/delete"]
+		if len(delKeys) != 2 || delKeys[0] == "" || delKeys[0] != delKeys[1] {
+			t.Fatalf("unexpected Delete Idempotency-Key sequence: %#v", delKeys)
+		}
+		delBundleKeys := seen["/v1/caches/"+testCacheID+"/delete-bundle"]
+		if len(delBundleKeys) != 2 || delBundleKeys[0] == "" || delBundleKeys[0] != delBundleKeys[1] {
+			t.Fatalf("unexpected DeleteBundle Idempotency-Key sequence: %#v", delBundleKeys)
 		}
 	})
 

@@ -82,7 +82,7 @@ func (e *Error) IsRetryable() bool {
 		return false
 	}
 	switch e.Kind {
-	case ErrorUnavailable, ErrorRateLimited, ErrorDeadlineExceeded:
+	case ErrorUnavailable, ErrorRateLimited:
 		return true
 	default:
 		return false
@@ -92,12 +92,20 @@ func (e *Error) IsRetryable() bool {
 // IsDegradable reports whether GetOrSet should fail open and invoke the
 // producer callback on a lookup failure.
 func (e *Error) IsDegradable() bool {
-	return e.IsRetryable()
+	if e == nil {
+		return false
+	}
+	switch e.Kind {
+	case ErrorUnavailable, ErrorRateLimited, ErrorDeadlineExceeded:
+		return true
+	default:
+		return false
+	}
 }
 
 func statusToKind(status int) ErrorKind {
 	switch status {
-	case http.StatusBadRequest:
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
 		return ErrorInvalidInput
 	case http.StatusUnauthorized:
 		return ErrorUnauthorized
@@ -107,6 +115,8 @@ func statusToKind(status int) ErrorKind {
 		return ErrorNotFound
 	case http.StatusMethodNotAllowed:
 		return ErrorMethodNotAllowed
+	case http.StatusRequestTimeout:
+		return ErrorDeadlineExceeded
 	case http.StatusConflict:
 		return ErrorConflict
 	case http.StatusRequestEntityTooLarge:

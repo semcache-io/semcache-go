@@ -3,6 +3,7 @@ package semcache
 import (
 	"bytes"
 	"context"
+	crand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,15 @@ import (
 	"net/http"
 	"time"
 )
+
+func newIdempotencyKey() string {
+	var b [16]byte
+	_, _ = crand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
 
 const (
 	maxSuccessBodyBytes = 64 << 20 // 64 MiB
@@ -64,7 +74,7 @@ func (c *Client) doJSON(
 	retryable bool,
 	timeout time.Duration,
 ) error {
-	return c.doJSONForCache(ctx, "", method, path, reqBody, out, retryable, timeout)
+	return c.doJSONForCache(ctx, "", method, path, reqBody, out, retryable, "", timeout)
 }
 
 func (c *Client) doJSONForCache(
@@ -75,6 +85,7 @@ func (c *Client) doJSONForCache(
 	reqBody any,
 	out any,
 	retryable bool,
+	idempotencyKey string,
 	timeout time.Duration,
 ) error {
 	if ctx == nil {
@@ -154,6 +165,9 @@ func (c *Client) doJSONForCache(
 		}
 		if c.apiKey != "" {
 			httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+		}
+		if idempotencyKey != "" {
+			httpReq.Header.Set("Idempotency-Key", idempotencyKey)
 		}
 
 		var apiErr *Error
