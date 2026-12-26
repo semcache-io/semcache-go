@@ -166,7 +166,7 @@ func TestShouldRetryOn429And503AndTransientNetworkErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("does_not_retry_504_or_408_and_maps_422_to_invalid_input", func(t *testing.T) {
+	t.Run("does_not_retry_504_408_or_500_and_maps_422_to_invalid_input", func(t *testing.T) {
 		cases := []struct {
 			status     int
 			kind       ErrorKind
@@ -174,6 +174,7 @@ func TestShouldRetryOn429And503AndTransientNetworkErrors(t *testing.T) {
 		}{
 			{http.StatusGatewayTimeout, ErrorDeadlineExceeded, true},
 			{http.StatusRequestTimeout, ErrorDeadlineExceeded, true},
+			{http.StatusInternalServerError, ErrorInternal, true},
 			{http.StatusUnprocessableEntity, ErrorInvalidInput, false},
 		}
 		for _, tc := range cases {
@@ -404,7 +405,7 @@ func TestShouldNeverRetryConditionalWrites(t *testing.T) {
 	}{
 		{"only_if_new", SetRequest{BundleID: "b", Question: "q", Answer: "a", OnlyIfNew: true}},
 		{"if_match", SetRequest{BundleID: "b", Question: "q", Answer: "a", IfMatch: "etag-1"}},
-		{"if_revision", SetRequest{BundleID: "b", Question: "q", Answer: "a", IfRevision: 3}},
+		{"if_revision", SetRequest{BundleID: "b", Question: "q", Answer: "a", IfRevision: Ptr(uint64(3))}},
 	}
 
 	for _, tc := range cases {

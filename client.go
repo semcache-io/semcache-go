@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const maxRegionCacheEntries = 1024
@@ -124,6 +126,51 @@ func (c *Client) Endpoint() string {
 	return c.baseURL
 }
 
+// String redacts credentials and encryption keys when formatting a *Client.
+func (c *Client) String() string {
+	if c == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("Client{endpoint:%q, apiKey:<redacted>, hasKeyring:%t}", c.baseURL, c.keyring != nil)
+}
+
+// GoString redacts credentials and encryption keys for %#v formatting.
+func (c *Client) GoString() string {
+	return c.String()
+}
+
+// LogValue redacts credentials and encryption keys when logging a *Client with log/slog.
+func (c *Client) LogValue() slog.Value {
+	if c == nil {
+		return slog.StringValue("<nil>")
+	}
+	return slog.GroupValue(
+		slog.String("endpoint", c.baseURL),
+		slog.Bool("has_api_key", c.apiKey != ""),
+		slog.Bool("has_keyring", c.keyring != nil),
+	)
+}
+
+func validateUTF8Field(field, value string) error {
+	if !utf8.ValidString(value) {
+		return invalidInputError(field+" must be valid UTF-8", FieldError{
+			Field:   field,
+			Message: "must be valid UTF-8",
+		})
+	}
+	return nil
+}
+
+func checkEncryptionContract(respEncrypted, hasKeyring bool) error {
+	if respEncrypted && !hasKeyring {
+		return invalidInputError("cache is encrypted, but no encryption keyring is configured")
+	}
+	if !respEncrypted && hasKeyring {
+		return invalidInputError("encryption keyring is configured, but server returned a plaintext response; use WithCacheKeyring(nil) for plaintext caches")
+	}
+	return nil
+}
+
 func validateCacheID(cacheID string) error {
 	if cacheID == "" || strings.TrimSpace(cacheID) != cacheID {
 		return invalidInputError("cache_id must not be empty or have surrounding whitespace", FieldError{
@@ -161,6 +208,13 @@ func validateSetRequest(req SetRequest) error {
 		)
 	}
 
+	if req.IfRevision != nil && *req.IfRevision < 1 {
+		return invalidInputError(
+			"if_revision must be >= 1",
+			FieldError{Field: "if_revision", Message: "must be >= 1"},
+		)
+	}
+
 	condCount := 0
 	if req.OnlyIfNew {
 		condCount++
@@ -168,7 +222,7 @@ func validateSetRequest(req SetRequest) error {
 	if req.IfMatch != "" {
 		condCount++
 	}
-	if req.IfRevision >= 1 {
+	if req.IfRevision != nil {
 		condCount++
 	}
 	if condCount > 1 {
@@ -197,16 +251,16 @@ type wireGetResponse struct {
 }
 
 type wireSetRequest struct {
-	BundleID        string `json:"bundle_id"`
-	BundleVersion   string `json:"bundle_version,omitempty"`
-	Question        string `json:"question"`
-	Answer          string `json:"answer"`
-	AnswerEncrypted *bool  `json:"answer_encrypted,omitempty"`
-	OnlyIfNew       bool   `json:"only_if_new,omitempty"`
-	IfMatch         string `json:"if_match,omitempty"`
-	IfRevision      uint64 `json:"if_revision,omitempty"`
-	ExpireInSeconds uint64 `json:"expire_in_seconds,omitempty"`
-	ExpireAt        string `json:"expire_at,omitempty"`
+	BundleID        string  `json:"bundle_id"`
+	BundleVersion   string  `json:"bundle_version,omitempty"`
+	Question        string  `json:"question"`
+	Answer          string  `json:"answer"`
+	AnswerEncrypted *bool   `json:"answer_encrypted,omitempty"`
+	OnlyIfNew       bool    `json:"only_if_new,omitempty"`
+	IfMatch         string  `json:"if_match,omitempty"`
+	IfRevision      *uint64 `json:"if_revision,omitempty"`
+	ExpireInSeconds uint64  `json:"expire_in_seconds,omitempty"`
+	ExpireAt        string  `json:"expire_at,omitempty"`
 }
 
 type wireSetResponse struct {
@@ -330,12 +384,25 @@ func (c *Client) getWithConfig(
 	if err := validateCacheID(cacheID); err != nil {
 		return nil, err
 	}
+	if err := validateUTF8Field("bundle_id", req.BundleID); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("bundle_version", req.BundleVersion); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("question", req.Question); err != nil {
+		return nil, err
+	}
 	if req.K < 0 {
 		return nil, invalidInputError("k must be >= 0", FieldError{Field: "k", Message: "must be >= 0"})
 	}
+	req.Question = SanitizeQuestion(req.Question)
 
 	var wire wireGetResponse
 	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "get"), req, &wire, true, "", timeout); err != nil {
+		return nil, err
+	}
+	if err := checkEncryptionContract(wire.Encrypted, keyring != nil); err != nil {
 		return nil, err
 	}
 
@@ -372,12 +439,40 @@ func (c *Client) setWithConfig(
 	req SetRequest,
 	keyring *Keyring,
 ) (*SetResponse, error) {
+	return c.setWithOptions(ctx, cacheID, req, keyring, c.callTimeout, true)
+}
+
+func (c *Client) setWithOptions(
+	ctx context.Context,
+	cacheID string,
+	req SetRequest,
+	keyring *Keyring,
+	timeout time.Duration,
+	allowRetry bool,
+) (*SetResponse, error) {
 	if err := validateCacheID(cacheID); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("bundle_id", req.BundleID); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("bundle_version", req.BundleVersion); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("question", req.Question); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("answer", req.Answer); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("if_match", req.IfMatch); err != nil {
 		return nil, err
 	}
 	if err := validateSetRequest(req); err != nil {
 		return nil, err
 	}
+
+	req.Question = SanitizeQuestion(req.Question)
 
 	effectiveVersion := req.BundleVersion
 	if effectiveVersion == "" {
@@ -415,9 +510,9 @@ func (c *Client) setWithConfig(
 		body.ExpireAt = req.ExpireAt.UTC().Format(time.RFC3339Nano)
 	}
 
-	isConditional := req.OnlyIfNew || req.IfMatch != "" || req.IfRevision >= 1
+	isConditional := req.OnlyIfNew || req.IfMatch != "" || req.IfRevision != nil
 	var wire wireSetResponse
-	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "set"), body, &wire, !isConditional, newIdempotencyKey(), c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "set"), body, &wire, allowRetry && !isConditional, newIdempotencyKey(), timeout); err != nil {
 		return nil, err
 	}
 
@@ -438,6 +533,16 @@ func (c *Client) Delete(ctx context.Context, cacheID string, req DeleteRequest) 
 	if err := validateCacheID(cacheID); err != nil {
 		return nil, err
 	}
+	if err := validateUTF8Field("bundle_id", req.BundleID); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("bundle_version", req.BundleVersion); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("question", req.Question); err != nil {
+		return nil, err
+	}
+	req.Question = SanitizeQuestion(req.Question)
 	var resp DeleteResponse
 	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "delete"), req, &resp, true, newIdempotencyKey(), c.callTimeout); err != nil {
 		return nil, err
@@ -449,6 +554,9 @@ func (c *Client) Delete(ctx context.Context, cacheID string, req DeleteRequest) 
 // all cached entries and versions under bundleID.
 func (c *Client) DeleteBundle(ctx context.Context, cacheID string, bundleID string) (*DeleteBundleResponse, error) {
 	if err := validateCacheID(cacheID); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("bundle_id", bundleID); err != nil {
 		return nil, err
 	}
 	var resp DeleteBundleResponse
@@ -476,20 +584,32 @@ func (c *Client) diffWithConfig(
 	if err := validateCacheID(cacheID); err != nil {
 		return nil, err
 	}
+	if err := validateUTF8Field("bundle_id", req.BundleID); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("from_version", req.FromVersion); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("to_version", req.ToVersion); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("question", req.Question); err != nil {
+		return nil, err
+	}
+	req.Question = SanitizeQuestion(req.Question)
 
 	var wire wireDiffResponse
 	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "diff"), req, &wire, true, "", c.callTimeout); err != nil {
 		return nil, err
 	}
+	if err := checkEncryptionContract(wire.Encrypted, keyring != nil); err != nil {
+		return nil, err
+	}
 
-	mapSide := func(side wireDiffSide, fallbackVer string) DiffSide {
-		ver := side.BundleVersion
-		if ver == "" {
-			ver = fallbackVer
-		}
+	mapSide := func(side wireDiffSide, requestedVer string) DiffSide {
 		var cand *Candidate
 		if side.Candidate != nil {
-			if mapped, ok := mapWireCandidate(*side.Candidate, wire.Encrypted, keyring, cacheID, req.BundleID, ver); ok {
+			if mapped, ok := mapWireCandidate(*side.Candidate, wire.Encrypted, keyring, cacheID, req.BundleID, requestedVer); ok {
 				cand = &mapped
 			}
 		}
@@ -539,6 +659,18 @@ func (c *Client) listEntriesWithConfig(
 	if err := validateCacheID(cacheID); err != nil {
 		return nil, err
 	}
+	if err := validateUTF8Field("bundle_id", req.BundleID); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("bundle_version", req.BundleVersion); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("match", req.Match); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("cursor", req.Cursor); err != nil {
+		return nil, err
+	}
 	if req.Limit < 0 {
 		return nil, invalidInputError("limit must be >= 0", FieldError{Field: "limit", Message: "must be >= 0"})
 	}
@@ -546,6 +678,21 @@ func (c *Client) listEntriesWithConfig(
 	var wire wireListEntriesResponse
 	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "entries"), req, &wire, true, "", c.callTimeout); err != nil {
 		return nil, err
+	}
+
+	hasAnswer := req.IncludeAnswers
+	if !hasAnswer {
+		for _, raw := range wire.Items {
+			if raw.Answer != nil {
+				hasAnswer = true
+				break
+			}
+		}
+	}
+	if hasAnswer {
+		if err := checkEncryptionContract(wire.Encrypted, keyring != nil); err != nil {
+			return nil, err
+		}
 	}
 
 	items := make([]EntryRecord, 0, len(wire.Items))
@@ -596,6 +743,12 @@ func (c *Client) ListBundles(ctx context.Context, cacheID string, req ListBundle
 	if err := validateCacheID(cacheID); err != nil {
 		return nil, err
 	}
+	if err := validateUTF8Field("match", req.Match); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("cursor", req.Cursor); err != nil {
+		return nil, err
+	}
 	if req.Limit < 0 {
 		return nil, invalidInputError("limit must be >= 0", FieldError{Field: "limit", Message: "must be >= 0"})
 	}
@@ -614,6 +767,12 @@ func (c *Client) ListBundles(ctx context.Context, cacheID string, req ListBundle
 // of recorded versions for a bundle.
 func (c *Client) BundleVersions(ctx context.Context, cacheID string, req VersionsRequest) (*Page[BundleVersionRecord], error) {
 	if err := validateCacheID(cacheID); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("bundle_id", req.BundleID); err != nil {
+		return nil, err
+	}
+	if err := validateUTF8Field("cursor", req.Cursor); err != nil {
 		return nil, err
 	}
 	if req.Limit < 0 {

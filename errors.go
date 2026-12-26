@@ -96,7 +96,7 @@ func (e *Error) IsDegradable() bool {
 		return false
 	}
 	switch e.Kind {
-	case ErrorUnavailable, ErrorRateLimited, ErrorDeadlineExceeded:
+	case ErrorUnavailable, ErrorRateLimited, ErrorDeadlineExceeded, ErrorInternal:
 		return true
 	default:
 		return false

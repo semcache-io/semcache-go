@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
@@ -58,6 +59,32 @@ type Keyring struct {
 	current   []byte
 	currentID [KeyIDSize]byte
 	byID      map[[KeyIDSize]byte][]byte
+}
+
+// String redacts raw key material when formatting a Keyring.
+func (k Keyring) String() string {
+	prev := len(k.byID)
+	if prev > 0 {
+		prev--
+	}
+	return fmt.Sprintf("Keyring{currentKeyID:%s, previousKeys:%d}", hex.EncodeToString(k.currentID[:]), prev)
+}
+
+// GoString redacts raw key material for %#v formatting.
+func (k Keyring) GoString() string {
+	return k.String()
+}
+
+// LogValue redacts raw key material when logging a Keyring with log/slog.
+func (k Keyring) LogValue() slog.Value {
+	prev := len(k.byID)
+	if prev > 0 {
+		prev--
+	}
+	return slog.GroupValue(
+		slog.String("current_key_id", hex.EncodeToString(k.currentID[:])),
+		slog.Int("previous_keys", prev),
+	)
 }
 
 // GenerateKey generates a cryptographically random 32-byte AES-256 key.
@@ -278,6 +305,18 @@ func encryptAnswerWithRandom(keyring *Keyring, binding AnswerBinding, plaintext 
 	}
 	if len(nonce) != nonceSize {
 		return nil, fmt.Errorf("semcache: nonce must be %d bytes (got %d)", nonceSize, len(nonce))
+	}
+	if !utf8.ValidString(plaintext) {
+		return nil, errors.New("semcache: plaintext answer must be valid UTF-8")
+	}
+	if !utf8.ValidString(binding.BundleID) {
+		return nil, errors.New("semcache: bundle_id must be valid UTF-8")
+	}
+	if !utf8.ValidString(binding.BundleVersion) {
+		return nil, errors.New("semcache: bundle_version must be valid UTF-8")
+	}
+	if !utf8.ValidString(binding.Question) {
+		return nil, errors.New("semcache: question must be valid UTF-8")
 	}
 	cacheUUID, err := parseUUIDBytes(binding.CacheID)
 	if err != nil {

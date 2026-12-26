@@ -29,6 +29,8 @@ const (
 	userAgent           = "semcache-go/" + Version
 )
 
+var errResponseTooLarge = errors.New("response body exceeded maximum allowed size")
+
 func computeBackoff(attempt int, policy RetryPolicy, retryAfter time.Duration, hasRetryAfter bool) time.Duration {
 	if hasRetryAfter {
 		if retryAfter < 0 {
@@ -198,11 +200,15 @@ func (c *Client) doJSONForCache(
 			}
 		} else {
 			status := resp.StatusCode
-			limit := int64(maxErrorBodyBytes)
+			var bodyBytes []byte
+			var readErr error
 			if status >= 200 && status < 300 {
-				limit = maxSuccessBodyBytes
+				bodyBytes, readErr = readBoundedBody(resp.Body, maxSuccessBodyBytes)
+			} else {
+				// Cap non-2xx reads without failing on truncation so huge proxy/WAF
+				// error bodies preserve the true HTTP status instead of turning into 503.
+				bodyBytes, readErr = io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 			}
-			bodyBytes, readErr := readBoundedBody(resp.Body, limit)
 			_ = resp.Body.Close()
 
 			if readErr != nil {
@@ -212,6 +218,15 @@ func (c *Client) doJSONForCache(
 						Status: http.StatusGatewayTimeout,
 						Detail: fmt.Sprintf("request canceled by caller: %v", cerr),
 						Cause:  cerr,
+					}
+				}
+				if errors.Is(readErr, errResponseTooLarge) {
+					return &Error{
+						Kind:      ErrorInternal,
+						Status:    status,
+						Detail:    fmt.Sprintf("response body exceeded %d byte limit", maxSuccessBodyBytes),
+						RequestID: resp.Header.Get("X-Request-Id"),
+						Cause:     readErr,
 					}
 				}
 				if callCtx.Err() != nil || isTimeoutError(readErr) {
@@ -310,7 +325,7 @@ func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("response body exceeded %d byte limit", limit)
+		return nil, fmt.Errorf("%w (%d bytes)", errResponseTooLarge, limit)
 	}
 	return data, nil
 }

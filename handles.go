@@ -2,7 +2,9 @@ package semcache
 
 import (
 	"context"
+	"fmt"
 	"iter"
+	"log/slog"
 )
 
 // Cache is a scoped handle bound to a single cache ID, optional per-cache
@@ -45,6 +47,25 @@ func (c *Client) Cache(cacheID string, opts ...CacheOption) (*Cache, error) {
 // ID returns the bound cache ID.
 func (c *Cache) ID() string {
 	return c.cacheID
+}
+
+// String redacts client credentials and encryption keys when formatting a Cache.
+func (c Cache) String() string {
+	return fmt.Sprintf("Cache{cacheID:%q, hasKeyring:%t, defaultExpireInSeconds:%d}", c.cacheID, c.keyring != nil, c.defaultExpireInSeconds)
+}
+
+// GoString redacts client credentials and encryption keys for %#v formatting.
+func (c Cache) GoString() string {
+	return c.String()
+}
+
+// LogValue redacts client credentials and encryption keys when logging a Cache with log/slog.
+func (c Cache) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("cache_id", c.cacheID),
+		slog.Bool("has_keyring", c.keyring != nil),
+		slog.Uint64("default_expire_in_seconds", c.defaultExpireInSeconds),
+	)
 }
 
 // Get looks up matching entries in this cache.
@@ -170,6 +191,33 @@ func (b *Bundle) BundleVersion() string {
 	return b.bundleVersion
 }
 
+// String redacts parent client credentials and encryption keys when formatting a Bundle.
+func (b Bundle) String() string {
+	cacheID := ""
+	if b.cache != nil {
+		cacheID = b.cache.cacheID
+	}
+	return fmt.Sprintf("Bundle{cacheID:%q, bundleID:%q, bundleVersion:%q}", cacheID, b.bundleID, b.bundleVersion)
+}
+
+// GoString redacts parent client credentials and encryption keys for %#v formatting.
+func (b Bundle) GoString() string {
+	return b.String()
+}
+
+// LogValue redacts parent client credentials and encryption keys when logging a Bundle with log/slog.
+func (b Bundle) LogValue() slog.Value {
+	cacheID := ""
+	if b.cache != nil {
+		cacheID = b.cache.cacheID
+	}
+	return slog.GroupValue(
+		slog.String("cache_id", cacheID),
+		slog.String("bundle_id", b.bundleID),
+		slog.String("bundle_version", b.bundleVersion),
+	)
+}
+
 // Get looks up matching cached answers for question in this bundle.
 func (b *Bundle) Get(ctx context.Context, question string, opts ...BundleGetOption) (*GetResponse, error) {
 	req := GetRequest{
@@ -203,7 +251,7 @@ func (b *Bundle) Set(ctx context.Context, question, answer string, opts ...Bundl
 	if cfg.err != nil {
 		return nil, cfg.err
 	}
-	if cfg.ifRevisionSet && cfg.req.IfRevision < 1 {
+	if cfg.ifRevisionSet && (cfg.req.IfRevision == nil || *cfg.req.IfRevision < 1) {
 		return nil, invalidInputError(
 			"if_revision must be >= 1",
 			FieldError{Field: "if_revision", Message: "must be >= 1"},

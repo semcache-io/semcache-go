@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"iter"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 )
 
 // GetOrSet performs a fail-open read-through lookup using k=1 and the client's
@@ -48,12 +50,35 @@ func (c *Client) getOrSetWithConfig(
 	if err := validateCacheID(cacheID); err != nil {
 		return GetOrSetOutcome{}, err
 	}
+	if err := validateUTF8Field("bundle_id", req.BundleID); err != nil {
+		return GetOrSetOutcome{}, err
+	}
+	if err := validateUTF8Field("bundle_version", req.BundleVersion); err != nil {
+		return GetOrSetOutcome{}, err
+	}
+	if err := validateUTF8Field("question", req.Question); err != nil {
+		return GetOrSetOutcome{}, err
+	}
+
+	sanitizedQuestion := SanitizeQuestion(req.Question)
+	if utf8.RuneCountInString(sanitizedQuestion) > MaxQuestionChars {
+		produced, prodErr := produce(ctx)
+		if prodErr != nil {
+			return GetOrSetOutcome{}, prodErr
+		}
+		return GetOrSetOutcome{
+			Hit:      false,
+			Degraded: false,
+			Stored:   false,
+			Answer:   produced.Answer,
+		}, nil
+	}
 
 	var degradeErr error
 	res, err := c.getWithConfig(ctx, cacheID, GetRequest{
 		BundleID:      req.BundleID,
 		BundleVersion: req.BundleVersion,
-		Question:      req.Question,
+		Question:      sanitizedQuestion,
 		K:             1,
 		Consistent:    req.Consistent,
 	}, keyring, c.getTimeout)
@@ -98,7 +123,7 @@ func (c *Client) getOrSetWithConfig(
 		}, nil
 	}
 
-	if produced.Uncacheable {
+	if produced.Uncacheable || strings.TrimSpace(produced.Answer) == "" {
 		return GetOrSetOutcome{
 			Hit:      false,
 			Degraded: false,
@@ -113,14 +138,14 @@ func (c *Client) getOrSetWithConfig(
 		expireInSeconds = defaultExpireInSeconds
 	}
 
-	setRes, setErr := c.setWithConfig(ctx, cacheID, SetRequest{
+	setRes, setErr := c.setWithOptions(ctx, cacheID, SetRequest{
 		BundleID:        req.BundleID,
 		BundleVersion:   req.BundleVersion,
-		Question:        req.Question,
+		Question:        sanitizedQuestion,
 		Answer:          produced.Answer,
 		ExpireInSeconds: expireInSeconds,
 		ExpireAt:        expireAt,
-	}, keyring)
+	}, keyring, c.getTimeout, false)
 	if setErr != nil {
 		var se *Error
 		if errors.As(setErr, &se) {
@@ -255,8 +280,9 @@ func paginateSeq[T any](
 }
 
 // DeleteBundles deletes multiple bundles concurrently using a bounded worker
-// pool (default concurrency 8 when concurrency <= 0). Results preserve the
-// order of bundleIDs; individual errors are recorded in DeleteBundlesResult.Err.
+// pool (default concurrency 8 when concurrency <= 0). Duplicate bundle IDs are
+// deduplicated while preserving first-seen order; individual errors are
+// recorded in DeleteBundlesResult.Err.
 func (c *Client) DeleteBundles(
 	ctx context.Context,
 	cacheID string,
@@ -266,15 +292,24 @@ func (c *Client) DeleteBundles(
 	if len(bundleIDs) == 0 {
 		return []DeleteBundlesResult{}
 	}
+	seen := make(map[string]struct{}, len(bundleIDs))
+	unique := make([]string, 0, len(bundleIDs))
+	for _, id := range bundleIDs {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
 	if concurrency <= 0 {
 		concurrency = defaultDeleteWorkers
 	}
 	workers := concurrency
-	if workers > len(bundleIDs) {
-		workers = len(bundleIDs)
+	if workers > len(unique) {
+		workers = len(unique)
 	}
 
-	results := make([]DeleteBundlesResult, len(bundleIDs))
+	results := make([]DeleteBundlesResult, len(unique))
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -284,10 +319,10 @@ func (c *Client) DeleteBundles(
 			defer wg.Done()
 			for {
 				idx := int(next.Add(1) - 1)
-				if idx >= len(bundleIDs) {
+				if idx >= len(unique) {
 					return
 				}
-				bid := bundleIDs[idx]
+				bid := unique[idx]
 				res, err := c.DeleteBundle(ctx, cacheID, bid)
 				if err != nil {
 					results[idx] = DeleteBundlesResult{

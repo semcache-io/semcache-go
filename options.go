@@ -3,6 +3,7 @@ package semcache
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -152,7 +153,11 @@ func isValidRegionSlug(region string) bool {
 
 func isLoopbackHost(host string) bool {
 	lower := strings.ToLower(host)
-	return lower == "localhost" || lower == "127.0.0.1" || lower == "::1"
+	if lower == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func trustedRegionApex(host string) string {
@@ -348,7 +353,7 @@ func WithIfMatch(etag string) BundleSetOption {
 func WithIfRevision(revision uint64) BundleSetOption {
 	return func(cfg *bundleSetConfig) {
 		cfg.ifRevisionSet = true
-		cfg.req.IfRevision = revision
+		cfg.req.IfRevision = Ptr(revision)
 	}
 }
 

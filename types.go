@@ -1,6 +1,10 @@
 package semcache
 
-import "time"
+import (
+	"strings"
+	"time"
+	"unicode"
+)
 
 const (
 	// DefaultEndpoint is the default global Semcache API base URL.
@@ -10,9 +14,37 @@ const (
 	// when BundleVersion is omitted on Get, Set, or Delete.
 	DefaultBundleVersion = "default"
 
+	// MaxQuestionChars is the maximum Unicode code-point (rune) length accepted
+	// for a question by Semcache.
+	MaxQuestionChars = 4096
+
 	// Version is the semantic version of this SDK.
 	Version = "0.3.0"
 )
+
+// SanitizeQuestion removes invisible Unicode control characters (category Cc)
+// while keeping '\n', '\r', and '\t', matching server-side normalization so
+// client encryption AAD and wire payloads stay aligned.
+func SanitizeQuestion(raw string) string {
+	needsClean := false
+	for _, r := range raw {
+		if unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' {
+			needsClean = true
+			break
+		}
+	}
+	if !needsClean {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if !unicode.IsControl(r) || r == '\n' || r == '\r' || r == '\t' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
 
 // Default timing and retry constants.
 const (
@@ -111,7 +143,7 @@ type SetRequest struct {
 	Answer          string
 	OnlyIfNew       bool
 	IfMatch         string
-	IfRevision      uint64
+	IfRevision      *uint64
 	ExpireInSeconds uint64
 	ExpireAt        *time.Time
 }

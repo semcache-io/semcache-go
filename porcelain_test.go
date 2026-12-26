@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -654,5 +655,153 @@ func TestShouldDeleteBundlesConcurrentlyWithBoundedWorkersAndPartialErrors(t *te
 				t.Fatalf("expected deleted=true err=nil for %s, got %+v", id, results[i])
 			}
 		}
+	}
+}
+
+func TestShouldDeduplicateBundleIDsInDeleteBundles(t *testing.T) {
+	ctx := context.Background()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"cache_id": testCacheID, "deleted": true})
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	res := c.DeleteBundles(ctx, testCacheID, []string{"b2", "b1", "b2", "b3", "b1"}, 4)
+	if len(res) != 3 || res[0].BundleID != "b2" || res[1].BundleID != "b1" || res[2].BundleID != "b3" {
+		t.Fatalf("unexpected dedup results: %+v", res)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("expected 3 HTTP calls for 3 unique bundles, got %d", calls.Load())
+	}
+}
+
+func TestShouldHandleSDK02SDK03SDK04SDK10SDK14InGetOrSet(t *testing.T) {
+	ctx := context.Background()
+	var mode atomic.Value
+	mode.Store("miss")
+	var getCalls, setCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := mode.Load().(string)
+		if strings.HasSuffix(r.URL.Path, "/get") {
+			getCalls.Add(1)
+			switch cur {
+			case "500":
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"kind": "internal", "detail": "boom"})
+			case "bad_json":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("not-json{"))
+			case "encrypted_no_key":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"cache_id": testCacheID, "encrypted": true, "candidates": []any{}})
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"cache_id": testCacheID, "encrypted": false, "candidates": []any{}, "reason": "no_entries"})
+			}
+			return
+		}
+		setCalls.Add(1)
+		if cur == "slow_set" {
+			time.Sleep(200 * time.Millisecond)
+		}
+		if cur == "503_set" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"cache_id": testCacheID, "stored": true, "etag": "e1", "revision": 1})
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv,
+		WithCallTimeout(5*time.Second),
+		WithGetTimeout(60*time.Millisecond),
+		WithRetryPolicy(RetryPolicy{MaxAttempts: 3, InitialBackoff: 5 * time.Millisecond, MaxBackoff: 10 * time.Millisecond}),
+	)
+
+	// SDK-02: > 4096 runes skips cache completely; 4096 4-byte emoji runes hits cache.
+	out, err := c.GetOrSet(ctx, testCacheID, GetOrSetRequest{
+		BundleID: "b1",
+		Question: strings.Repeat("a", MaxQuestionChars+1),
+	}, func(context.Context) (ProducedAnswer, error) {
+		return ProducedAnswer{Answer: "live"}, nil
+	})
+	if err != nil || out.Answer != "live" || out.Stored || getCalls.Load() != 0 || setCalls.Load() != 0 {
+		t.Fatalf("long question must skip cache: out=%+v err=%v gets=%d sets=%d", out, err, getCalls.Load(), setCalls.Load())
+	}
+
+	outEmoji, err := c.GetOrSet(ctx, testCacheID, GetOrSetRequest{
+		BundleID: "b1",
+		Question: strings.Repeat("😀", MaxQuestionChars),
+	}, func(context.Context) (ProducedAnswer, error) {
+		return ProducedAnswer{Answer: "stored"}, nil
+	})
+	if err != nil || !outEmoji.Stored || getCalls.Load() != 1 || setCalls.Load() != 1 {
+		t.Fatalf("4096 emoji runes should hit cache: out=%+v err=%v gets=%d sets=%d", outEmoji, err, getCalls.Load(), setCalls.Load())
+	}
+
+	// SDK-10: Blank answer skips /set.
+	setsBefore := setCalls.Load()
+	blankOut, err := c.GetOrSet(ctx, testCacheID, GetOrSetRequest{BundleID: "b1", Question: "blank?"}, func(context.Context) (ProducedAnswer, error) {
+		return ProducedAnswer{Answer: "   \n\t "}, nil
+	})
+	if err != nil || blankOut.Stored || blankOut.StoreErr != nil || setCalls.Load() != setsBefore {
+		t.Fatalf("blank answer must skip /set: out=%+v err=%v", blankOut, err)
+	}
+
+	// SDK-04: HTTP 500 and malformed 200 JSON degrade cleanly.
+	for _, m := range []string{"500", "bad_json"} {
+		mode.Store(m)
+		res, err := c.GetOrSet(ctx, testCacheID, GetOrSetRequest{BundleID: "b1", Question: "degrade?"}, func(context.Context) (ProducedAnswer, error) {
+			return ProducedAnswer{Answer: "fallback"}, nil
+		})
+		if err != nil || !res.Degraded || res.Answer != "fallback" {
+			t.Fatalf("mode %s must degrade: res=%+v err=%v", m, res, err)
+		}
+	}
+
+	// SDK-03: Encrypted cache without keyring fails fast without calling produce.
+	mode.Store("encrypted_no_key")
+	prodCalled := false
+	_, err = c.GetOrSet(ctx, testCacheID, GetOrSetRequest{BundleID: "b1", Question: "secret?"}, func(context.Context) (ProducedAnswer, error) {
+		prodCalled = true
+		return ProducedAnswer{Answer: "never"}, nil
+	})
+	var se *Error
+	if !errors.As(err, &se) || se.Kind != ErrorInvalidInput || prodCalled {
+		t.Fatalf("expected fail-closed invalid_input without calling produce: err=%v prodCalled=%v", err, prodCalled)
+	}
+
+	// SDK-14: Best-effort /set is bounded by getTimeout (60ms, not 5s) and never retried on 503.
+	mode.Store("slow_set")
+	start := time.Now()
+	slowOut, err := c.GetOrSet(ctx, testCacheID, GetOrSetRequest{BundleID: "b1", Question: "slow?"}, func(context.Context) (ProducedAnswer, error) {
+		return ProducedAnswer{Answer: "fast-out"}, nil
+	})
+	if err != nil || slowOut.Stored || slowOut.Answer != "fast-out" || time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("slow /set must bound to getTimeout: out=%+v err=%v elapsed=%s", slowOut, err, time.Since(start))
+	}
+	se = nil
+	if !errors.As(slowOut.StoreErr, &se) || se.Kind != ErrorDeadlineExceeded {
+		t.Fatalf("expected deadline_exceeded StoreErr, got %v", slowOut.StoreErr)
+	}
+
+	mode.Store("503_set")
+	setsBefore = setCalls.Load()
+	out503, err := c.GetOrSet(ctx, testCacheID, GetOrSetRequest{BundleID: "b1", Question: "no-retry?"}, func(context.Context) (ProducedAnswer, error) {
+		return ProducedAnswer{Answer: "ok"}, nil
+	})
+	if err != nil || setCalls.Load() != setsBefore+1 {
+		t.Fatalf("best-effort /set must not retry on 503: err=%v calls=%d", err, setCalls.Load()-setsBefore)
+	}
+	se = nil
+	if !errors.As(out503.StoreErr, &se) || se.Kind != ErrorUnavailable {
+		t.Fatalf("expected unavailable StoreErr, got %v", out503.StoreErr)
 	}
 }

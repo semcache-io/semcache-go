@@ -1,14 +1,18 @@
 package semcache
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -644,10 +648,11 @@ func TestShouldValidateSetAndQueryInputsClientSide(t *testing.T) {
 	}{
 		{"expire_in_seconds_and_expire_at", SetRequest{BundleID: "b", Question: "q", Answer: "a", ExpireInSeconds: 60, ExpireAt: &future}},
 		{"zero_expire_at", SetRequest{BundleID: "b", Question: "q", Answer: "a", ExpireAt: &zeroTime}},
+		{"zero_if_revision", SetRequest{BundleID: "b", Question: "q", Answer: "a", IfRevision: Ptr(uint64(0))}},
 		{"only_if_new_and_if_match", SetRequest{BundleID: "b", Question: "q", Answer: "a", OnlyIfNew: true, IfMatch: "etag-1"}},
-		{"only_if_new_and_if_revision", SetRequest{BundleID: "b", Question: "q", Answer: "a", OnlyIfNew: true, IfRevision: 1}},
-		{"if_match_and_if_revision", SetRequest{BundleID: "b", Question: "q", Answer: "a", IfMatch: "etag-1", IfRevision: 2}},
-		{"all_three_conditionals", SetRequest{BundleID: "b", Question: "q", Answer: "a", OnlyIfNew: true, IfMatch: "etag-1", IfRevision: 2}},
+		{"only_if_new_and_if_revision", SetRequest{BundleID: "b", Question: "q", Answer: "a", OnlyIfNew: true, IfRevision: Ptr(uint64(1))}},
+		{"if_match_and_if_revision", SetRequest{BundleID: "b", Question: "q", Answer: "a", IfMatch: "etag-1", IfRevision: Ptr(uint64(2))}},
+		{"all_three_conditionals", SetRequest{BundleID: "b", Question: "q", Answer: "a", OnlyIfNew: true, IfMatch: "etag-1", IfRevision: Ptr(uint64(2))}},
 	}
 	for _, tc := range invalidSets {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1020,4 +1025,335 @@ func TestShouldRejectUntrusted421RedirectTargetsAndPreventLoops(t *testing.T) {
 	if hitsA != 1 || hitsB != 1 {
 		t.Fatalf("expected exactly 1 hop (hitsA=1, hitsB=1), got hitsA=%d hitsB=%d", hitsA, hitsB)
 	}
+}
+
+func TestShouldSanitizeControlCharsBeforeAADBindingAndWireSend(t *testing.T) {
+	ctx := context.Background()
+	key, _ := GenerateKey()
+	kr, _ := NewKeyring(key)
+
+	var storedQ, storedA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/set") {
+			storedQ = req["question"].(string)
+			storedA = req["answer"].(string)
+			_ = json.NewEncoder(w).Encode(map[string]any{"cache_id": testCacheID, "stored": true, "etag": "e1", "revision": 1})
+			return
+		}
+		if req["question"].(string) != storedQ {
+			t.Errorf("get question %q != stored %q", req["question"], storedQ)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"cache_id":  testCacheID,
+			"encrypted": true,
+			"candidates": []map[string]any{{
+				"question":    storedQ,
+				"answer":      storedA,
+				"etag":        "e1",
+				"revision":    1,
+				"probability": 1.0,
+				"matched_by":  "exact_text",
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, WithKeyring(kr))
+	dirty := "What\x00 is\x07 Q1\n\trevenue?\x7f\u009b"
+	expected := "What is Q1\n\trevenue?"
+	if got := SanitizeQuestion(dirty); got != expected {
+		t.Fatalf("SanitizeQuestion = %q, want %q", got, expected)
+	}
+	if _, err := c.Set(ctx, testCacheID, SetRequest{BundleID: "b1", Question: dirty, Answer: "$42M"}); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if storedQ != expected {
+		t.Fatalf("wire question = %q, want %q", storedQ, expected)
+	}
+	got, err := c.Get(ctx, testCacheID, GetRequest{BundleID: "b1", Question: dirty})
+	if err != nil || len(got.Candidates) != 1 || got.Candidates[0].Answer != "$42M" {
+		t.Fatalf("Get: res=%+v err=%v", got, err)
+	}
+}
+
+func TestShouldFailClosedOnMissingOrMismatchedKeyring(t *testing.T) {
+	ctx := context.Background()
+	var encrypted atomic.Bool
+	encrypted.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		isEnc := encrypted.Load()
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/get"):
+			ans := "plaintext"
+			if isEnc {
+				ans = "ciphertext-b64"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id":  testCacheID,
+				"encrypted": isEnc,
+				"candidates": []map[string]any{{
+					"question":    "Q?",
+					"answer":      ans,
+					"etag":        "e1",
+					"revision":    1,
+					"probability": 1.0,
+					"matched_by":  "exact_text",
+				}},
+			})
+		case strings.HasSuffix(r.URL.Path, "/diff"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id":  testCacheID,
+				"encrypted": isEnc,
+				"question":  "Q?",
+				"from":      map[string]any{"bundle_version": "v1", "reason": "no_entries"},
+				"to":        map[string]any{"bundle_version": "v2", "reason": "no_entries"},
+			})
+		case strings.HasSuffix(r.URL.Path, "/entries"):
+			item := map[string]any{
+				"id": "1", "bundle_id": "b1", "bundle_version": "v1",
+				"question": "Q?", "answer_bytes": 9, "etag": "e1",
+				"created_at": "t", "updated_at": "t",
+			}
+			if req["include_answers"] == true {
+				if isEnc {
+					item["answer"] = "ciphertext-b64"
+				} else {
+					item["answer"] = "plaintext"
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id":  testCacheID,
+				"encrypted": isEnc,
+				"items":     []map[string]any{item},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	// 1. encrypted=true with no keyring fails closed on get/diff/listEntries(include_answers=true).
+	noKeyClient := newTestClient(t, srv)
+	for name, fn := range map[string]func() error{
+		"get": func() error {
+			_, err := noKeyClient.Get(ctx, testCacheID, GetRequest{BundleID: "b1", Question: "Q?"})
+			return err
+		},
+		"diff": func() error {
+			_, err := noKeyClient.Diff(ctx, testCacheID, DiffRequest{BundleID: "b1", FromVersion: "v1", ToVersion: "v2", Question: "Q?"})
+			return err
+		},
+		"entries_with_answers": func() error {
+			_, err := noKeyClient.ListEntries(ctx, testCacheID, ListEntriesRequest{IncludeAnswers: true})
+			return err
+		},
+	} {
+		err := fn()
+		var se *Error
+		if !errors.As(err, &se) || se.Kind != ErrorInvalidInput {
+			t.Fatalf("%s: expected invalid_input when keyring missing, got %v", name, err)
+		}
+	}
+	// Metadata-only ListEntries succeeds without keyring.
+	if res, err := noKeyClient.ListEntries(ctx, testCacheID, ListEntriesRequest{}); err != nil || len(res.Items) != 1 {
+		t.Fatalf("metadata-only ListEntries failed: res=%+v err=%v", res, err)
+	}
+
+	// 2. encrypted=false with keyring configured rejects downgrade unless WithCacheKeyring(nil) is used.
+	encrypted.Store(false)
+	key, _ := GenerateKey()
+	kr, _ := NewKeyring(key)
+	keyedClient := newTestClient(t, srv, WithKeyring(kr))
+	if _, err := keyedClient.Get(ctx, testCacheID, GetRequest{BundleID: "b1", Question: "Q?"}); err == nil {
+		t.Fatal("expected plaintext downgrade rejection on Get")
+	}
+	if _, err := keyedClient.Diff(ctx, testCacheID, DiffRequest{BundleID: "b1", FromVersion: "v1", ToVersion: "v2", Question: "Q?"}); err == nil {
+		t.Fatal("expected plaintext downgrade rejection on Diff")
+	}
+	if _, err := keyedClient.ListEntries(ctx, testCacheID, ListEntriesRequest{IncludeAnswers: true}); err == nil {
+		t.Fatal("expected plaintext downgrade rejection on ListEntries(IncludeAnswers=true)")
+	}
+	plainHandle, err := keyedClient.Cache(testCacheID, WithCacheKeyring(nil))
+	if err != nil {
+		t.Fatalf("Cache(WithCacheKeyring(nil)): %v", err)
+	}
+	got, err := plainHandle.Get(ctx, GetRequest{BundleID: "b1", Question: "Q?"})
+	if err != nil || len(got.Candidates) != 1 || got.Candidates[0].Answer != "plaintext" {
+		t.Fatalf("plainHandle.Get failed: res=%+v err=%v", got, err)
+	}
+}
+
+func TestShouldBindDiffDecryptionToRequestedVersionsNotServerClaimedVersions(t *testing.T) {
+	ctx := context.Background()
+	key, _ := GenerateKey()
+	kr, _ := NewKeyring(key)
+
+	encV1, err := EncryptAnswer(kr, AnswerBinding{
+		CacheID:       testCacheID,
+		BundleID:      "b1",
+		BundleVersion: "v1",
+		Question:      "Q?",
+	}, "answer-from-v1")
+	if err != nil {
+		t.Fatalf("EncryptAnswer: %v", err)
+	}
+	encV1B64 := base64.StdEncoding.EncodeToString(encV1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"cache_id":  testCacheID,
+			"encrypted": true,
+			"question":  "Q?",
+			"from": map[string]any{
+				"bundle_version": "v1",
+				"candidate": map[string]any{
+					"question": "Q?", "answer": encV1B64, "etag": "e1", "revision": 1, "probability": 1.0, "matched_by": "exact_text",
+				},
+			},
+			"to": map[string]any{
+				"bundle_version": "v1",
+				"candidate": map[string]any{
+					"question": "Q?", "answer": encV1B64, "etag": "e1", "revision": 1, "probability": 1.0, "matched_by": "exact_text",
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, WithKeyring(kr))
+	diff, err := c.Diff(ctx, testCacheID, DiffRequest{BundleID: "b1", FromVersion: "v1", ToVersion: "v2", Question: "Q?"})
+	if err != nil {
+		t.Fatalf("Diff: %v", err)
+	}
+	if diff.From.Candidate == nil || diff.From.Candidate.Answer != "answer-from-v1" {
+		t.Fatalf("expected From candidate to decrypt under v1, got %+v", diff.From.Candidate)
+	}
+	if diff.To.Candidate != nil {
+		t.Fatalf("expected To candidate encrypted for v1 to fail AAD check under requested to_version=v2, got %+v", diff.To.Candidate)
+	}
+}
+
+func TestShouldRejectInvalidUTF8InCryptoAndRequests(t *testing.T) {
+	ctx := context.Background()
+	bad := string([]byte{0xff, 0xfe})
+	key, _ := GenerateKey()
+	kr, _ := NewKeyring(key)
+
+	if _, err := EncryptAnswer(kr, AnswerBinding{CacheID: testCacheID, BundleID: "b", BundleVersion: "v1", Question: "Q?"}, bad); err == nil {
+		t.Fatal("EncryptAnswer must reject invalid UTF-8 plaintext")
+	}
+	if _, err := EncryptAnswer(kr, AnswerBinding{CacheID: testCacheID, BundleID: bad, BundleVersion: "v1", Question: "Q?"}, "ok"); err == nil {
+		t.Fatal("EncryptAnswer must reject invalid UTF-8 bundle_id")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("server must not be called on invalid UTF-8 input: %s", r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, srv)
+
+	if _, err := c.Get(ctx, testCacheID, GetRequest{BundleID: "b", Question: bad}); err == nil {
+		t.Fatal("Get must reject invalid UTF-8 question")
+	}
+	if _, err := c.Set(ctx, testCacheID, SetRequest{BundleID: "b", Question: "q", Answer: bad}); err == nil {
+		t.Fatal("Set must reject invalid UTF-8 answer")
+	}
+	if _, err := c.Delete(ctx, testCacheID, DeleteRequest{BundleID: "b", Question: bad}); err == nil {
+		t.Fatal("Delete must reject invalid UTF-8 question")
+	}
+	if _, err := c.DeleteBundle(ctx, testCacheID, bad); err == nil {
+		t.Fatal("DeleteBundle must reject invalid UTF-8 bundle_id")
+	}
+	if _, err := c.Diff(ctx, testCacheID, DiffRequest{BundleID: "b", FromVersion: "v1", ToVersion: bad, Question: "q"}); err == nil {
+		t.Fatal("Diff must reject invalid UTF-8 to_version")
+	}
+}
+
+func TestShouldRedactCredentialsInFmtAndSlogAcrossClientKeyringCacheBundle(t *testing.T) {
+	secretAPIKey := "semc_super_secret_api_key_999"
+	rawKey := bytes.Repeat([]byte{0x41}, KeySize)
+	kr, err := NewKeyring(rawKey)
+	if err != nil {
+		t.Fatalf("NewKeyring: %v", err)
+	}
+	c, err := NewClient(WithAPIKey(secretAPIKey), WithKeyring(kr))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	cache, err := c.Cache(testCacheID)
+	if err != nil {
+		t.Fatalf("Cache: %v", err)
+	}
+	bundle := cache.Bundle("docs/secret", "v1")
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	logger.Info("inspect",
+		"client", c,
+		"keyring", kr,
+		"nil_keyring", (*Keyring)(nil),
+		"nil_client", (*Client)(nil),
+		"cache", cache,
+		"bundle", bundle,
+	)
+
+	formatted := strings.Join([]string{
+		fmt.Sprintf("%v %+v %#v", c, c, c),
+		fmt.Sprintf("%v %+v %#v", kr, *kr, kr),
+		fmt.Sprintf("%v %+v %#v", cache, *cache, cache),
+		fmt.Sprintf("%v %+v %#v", bundle, *bundle, bundle),
+		logBuf.String(),
+	}, "\n")
+
+	if strings.Contains(formatted, secretAPIKey) {
+		t.Fatalf("API key leaked in formatted/logged output:\n%s", formatted)
+	}
+	if strings.Contains(formatted, "65 65 65 65") || strings.Contains(formatted, "0x41, 0x41") || strings.Contains(formatted, "AAAAAAAA") {
+		t.Fatalf("raw encryption key bytes leaked in formatted/logged output:\n%s", formatted)
+	}
+}
+
+func TestShouldPreserveHTTPStatusOnOversizedErrorBodyAndRejectOversized2xxAsNonRetryableInternal(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("oversized_4xx_preserves_status_without_retrying", func(t *testing.T) {
+		var attempts atomic.Int32
+		bigErrBody := bytes.Repeat([]byte("E"), maxErrorBodyBytes+4096)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write(bigErrBody)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(t, srv, WithRetryPolicy(RetryPolicy{MaxAttempts: 3, InitialBackoff: time.Millisecond, MaxBackoff: 5 * time.Millisecond}))
+		_, err := c.ListRegions(ctx)
+		var se *Error
+		if !errors.As(err, &se) {
+			t.Fatalf("expected *Error, got %v", err)
+		}
+		if se.Status != http.StatusForbidden || se.Kind != ErrorForbidden {
+			t.Fatalf("expected 403 forbidden preserved, got status=%d kind=%s", se.Status, se.Kind)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("403 must not be retried, attempts=%d", attempts.Load())
+		}
+	})
+
+	t.Run("readBoundedBody_sentinel_returns_errResponseTooLarge", func(t *testing.T) {
+		_, err := readBoundedBody(bytes.NewReader([]byte("0123456789")), 5)
+		if !errors.Is(err, errResponseTooLarge) {
+			t.Fatalf("expected errResponseTooLarge, got %v", err)
+		}
+	})
 }
