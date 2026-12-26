@@ -1357,3 +1357,85 @@ func TestShouldPreserveHTTPStatusOnOversizedErrorBodyAndRejectOversized2xxAsNonR
 		}
 	})
 }
+
+func TestShouldUnmarshalNoCandidatesReasonValues(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		raw  string
+		want NoCandidatesReason
+	}{
+		{"unavailable", NoCandidatesUnavailable},
+		{"no_match", NoCandidatesNoMatch},
+		{"no_entries", NoCandidatesNoEntries},
+	}
+
+	for _, tc := range cases {
+		t.Run("json_"+tc.raw, func(t *testing.T) {
+			payload := fmt.Sprintf(`{"cache_id":%q,"encrypted":false,"candidates":[],"reason":%q}`, testCacheID, tc.raw)
+			var got GetResponse
+			if err := json.Unmarshal([]byte(payload), &got); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			if got.Reason != tc.want {
+				t.Fatalf("GetResponse.Reason = %q, want %q", got.Reason, tc.want)
+			}
+			if len(got.Candidates) != 0 {
+				t.Fatalf("expected 0 candidates, got %d", len(got.Candidates))
+			}
+		})
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/caches/" + testCacheID + "/get":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id":   testCacheID,
+				"encrypted":  false,
+				"candidates": []any{},
+				"reason":     "unavailable",
+			})
+		case "/v1/caches/" + testCacheID + "/diff":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id":  testCacheID,
+				"encrypted": false,
+				"question":  "Q?",
+				"from": map[string]any{
+					"bundle_version": "v1",
+					"reason":         "unavailable",
+				},
+				"to": map[string]any{
+					"bundle_version": "v2",
+					"reason":         "no_match",
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+
+	getRes, err := c.Get(ctx, testCacheID, GetRequest{BundleID: "docs/q1.pdf", Question: "Q?"})
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if getRes.Reason != NoCandidatesUnavailable {
+		t.Fatalf("Client.Get Reason = %q, want %q", getRes.Reason, NoCandidatesUnavailable)
+	}
+
+	diffRes, err := c.Diff(ctx, testCacheID, DiffRequest{
+		BundleID:    "docs/q1.pdf",
+		FromVersion: "v1",
+		ToVersion:   "v2",
+		Question:    "Q?",
+	})
+	if err != nil {
+		t.Fatalf("Diff: %v", err)
+	}
+	if diffRes.From.Reason != NoCandidatesUnavailable || diffRes.To.Reason != NoCandidatesNoMatch {
+		t.Fatalf("unexpected diff reasons: from=%q to=%q", diffRes.From.Reason, diffRes.To.Reason)
+	}
+}

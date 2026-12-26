@@ -95,7 +95,7 @@ func main() {
 
 ## Client-Side AES-256-GCM Encryption
 
-On encrypted caches, answers are encrypted locally with AES-256-GCM and bound to `(cache_id, bundle_id, bundle_version, question)`. Your keys never leave your application.
+On encrypted caches, answers are encrypted locally with AES-256-GCM and bound to `(cache_id, bundle_id, bundle_version, question)`. Your keys never leave your application, and Semcache never receives decrypted answer text. Semcache still sees question text, bundle IDs, versions, encrypted answer size, and a per-cache equality digest (used to check whether two answers in the same cache match without reading them).
 
 ```go
 // Generate a new 32-byte key (store securely in your secret manager).

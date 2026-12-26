@@ -86,6 +86,8 @@ type NoCandidatesReason string
 const (
 	NoCandidatesNoEntries NoCandidatesReason = "no_entries"
 	NoCandidatesNoMatch   NoCandidatesReason = "no_match"
+	// NoCandidatesUnavailable reports that semantic matching was temporarily unavailable.
+	NoCandidatesUnavailable NoCandidatesReason = "unavailable"
 )
 
 // RegionInfo describes a single customer-facing deployment region returned by
