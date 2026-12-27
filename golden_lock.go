@@ -199,6 +199,9 @@ func (c *Client) GoldenStatus(ctx context.Context, cacheID string, req GoldenSta
 	if resp.PendingVersions == nil {
 		resp.PendingVersions = []PendingVersionSummary{}
 	}
+	if resp.RollbackVersions == nil {
+		resp.RollbackVersions = []PendingVersionSummary{}
+	}
 	return &resp, nil
 }
 

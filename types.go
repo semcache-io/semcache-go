@@ -577,7 +577,8 @@ type PendingVersionSummary struct {
 // GoldenStatusResponse is returned by Client.GoldenStatus.
 type GoldenStatusResponse struct {
 	GoldenLockRecord
-	PendingVersions []PendingVersionSummary `json:"pending_versions,omitempty"`
+	PendingVersions  []PendingVersionSummary `json:"pending_versions,omitempty"`
+	RollbackVersions []PendingVersionSummary `json:"rollback_versions,omitempty"`
 }
 
 // GoldenListRequest is the input for POST /v1/caches/{cache_id}/golden-lock/list.
