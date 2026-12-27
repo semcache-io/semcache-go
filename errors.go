@@ -40,6 +40,7 @@ type FieldError struct {
 // Callers can inspect it using errors.As.
 type Error struct {
 	Kind          ErrorKind
+	Code          string
 	Status        int
 	Detail        string
 	Fields        []FieldError
@@ -58,6 +59,9 @@ func (e *Error) Error() string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "semcache: %s (status=%d): %s", e.Kind, e.Status, e.Detail)
+	if e.Code != "" {
+		fmt.Fprintf(&b, " [code=%s]", e.Code)
+	}
 	if e.Region != "" || e.Endpoint != "" {
 		fmt.Fprintf(&b, " [region=%s endpoint=%s]", e.Region, e.Endpoint)
 	}
@@ -187,6 +191,7 @@ func isAllASCIIUnsignedDigits(s string) bool {
 
 type wireProblem struct {
 	Kind         string          `json:"kind"`
+	Code         string          `json:"code"`
 	Title        string          `json:"title"`
 	Detail       string          `json:"detail"`
 	Fields       json.RawMessage `json:"fields"`
@@ -263,6 +268,7 @@ func decodeErrorResponse(status int, header http.Header, body []byte, now time.T
 			}
 			return &Error{
 				Kind:          kind,
+				Code:          p.Code,
 				Status:        status,
 				Detail:        detail,
 				Fields:        decodeFieldErrors(p.Fields),

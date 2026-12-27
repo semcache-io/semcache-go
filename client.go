@@ -161,6 +161,71 @@ func validateUTF8Field(field, value string) error {
 	return nil
 }
 
+func validateProvenanceUTF8(p *EntryProvenance) error {
+	if p == nil {
+		return nil
+	}
+	if err := validateUTF8Field("provenance.agent", p.Agent); err != nil {
+		return err
+	}
+	if err := validateUTF8Field("provenance.model", p.Model); err != nil {
+		return err
+	}
+	if err := validateUTF8Field("provenance.prompt_version", p.PromptVersion); err != nil {
+		return err
+	}
+	if err := validateUTF8Field("provenance.trace_id", p.TraceID); err != nil {
+		return err
+	}
+	for i, c := range p.Citations {
+		prefix := fmt.Sprintf("provenance.citations[%d].", i)
+		if err := validateUTF8Field(prefix+"doc", c.Doc); err != nil {
+			return err
+		}
+		if err := validateUTF8Field(prefix+"section", c.Section); err != nil {
+			return err
+		}
+		if err := validateUTF8Field(prefix+"page", c.Page); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateDocumentsUTF8(docs []DocumentManifestEntry) error {
+	for i, d := range docs {
+		prefix := fmt.Sprintf("documents[%d].", i)
+		if err := validateUTF8Field(prefix+"doc_id", d.DocID); err != nil {
+			return err
+		}
+		if err := validateUTF8Field(prefix+"title", d.Title); err != nil {
+			return err
+		}
+		if err := validateUTF8Field(prefix+"filename", d.Filename); err != nil {
+			return err
+		}
+		if err := validateUTF8Field(prefix+"description", d.Description); err != nil {
+			return err
+		}
+		if err := validateUTF8Field(prefix+"hash", d.Hash); err != nil {
+			return err
+		}
+		if err := validateUTF8Field(prefix+"mime_type", d.MimeType); err != nil {
+			return err
+		}
+		if err := validateUTF8Field(prefix+"source_url", d.SourceURL); err != nil {
+			return err
+		}
+		if err := validateUTF8Field(prefix+"created_at", d.CreatedAt); err != nil {
+			return err
+		}
+		if err := validateUTF8Field(prefix+"updated_at", d.UpdatedAt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func checkEncryptionContract(respEncrypted, hasKeyring bool) error {
 	if respEncrypted && !hasKeyring {
 		return invalidInputError("cache is encrypted, but no encryption keyring is configured")
@@ -235,32 +300,40 @@ func validateSetRequest(req SetRequest) error {
 }
 
 type wireCandidate struct {
-	Question    string    `json:"question"`
-	Answer      string    `json:"answer"`
-	ETag        string    `json:"etag"`
-	Revision    *uint64   `json:"revision"`
-	Probability float64   `json:"probability"`
-	MatchedBy   MatchedBy `json:"matched_by"`
+	Question    string           `json:"question"`
+	Answer      string           `json:"answer"`
+	ETag        string           `json:"etag"`
+	Revision    *uint64          `json:"revision"`
+	Probability float64          `json:"probability"`
+	MatchedBy   MatchedBy        `json:"matched_by"`
+	TrustStatus TrustStatus      `json:"trust_status"`
+	Provenance  *EntryProvenance `json:"provenance"`
 }
 
 type wireGetResponse struct {
-	CacheID    string             `json:"cache_id"`
-	Encrypted  bool               `json:"encrypted"`
-	Candidates []wireCandidate    `json:"candidates"`
-	Reason     NoCandidatesReason `json:"reason"`
+	CacheID             string              `json:"cache_id"`
+	Encrypted           bool                `json:"encrypted"`
+	ServedBundleVersion string              `json:"served_bundle_version"`
+	ServedBundleID      string              `json:"served_bundle_id"`
+	GoldenLock          *GoldenLockMeta     `json:"golden_lock"`
+	StageCandidate      *StageCandidateHint `json:"stage_candidate"`
+	Candidates          []wireCandidate     `json:"candidates"`
+	Reason              NoCandidatesReason  `json:"reason"`
 }
 
 type wireSetRequest struct {
-	BundleID        string  `json:"bundle_id"`
-	BundleVersion   string  `json:"bundle_version,omitempty"`
-	Question        string  `json:"question"`
-	Answer          string  `json:"answer"`
-	AnswerEncrypted *bool   `json:"answer_encrypted,omitempty"`
-	OnlyIfNew       bool    `json:"only_if_new,omitempty"`
-	IfMatch         string  `json:"if_match,omitempty"`
-	IfRevision      *uint64 `json:"if_revision,omitempty"`
-	ExpireInSeconds uint64  `json:"expire_in_seconds,omitempty"`
-	ExpireAt        string  `json:"expire_at,omitempty"`
+	BundleID        string                  `json:"bundle_id"`
+	BundleVersion   string                  `json:"bundle_version,omitempty"`
+	Question        string                  `json:"question"`
+	Answer          string                  `json:"answer"`
+	AnswerEncrypted *bool                   `json:"answer_encrypted,omitempty"`
+	OnlyIfNew       bool                    `json:"only_if_new,omitempty"`
+	IfMatch         string                  `json:"if_match,omitempty"`
+	IfRevision      *uint64                 `json:"if_revision,omitempty"`
+	ExpireInSeconds uint64                  `json:"expire_in_seconds,omitempty"`
+	ExpireAt        string                  `json:"expire_at,omitempty"`
+	Provenance      *EntryProvenance        `json:"provenance,omitempty"`
+	Documents       []DocumentManifestEntry `json:"documents,omitempty"`
 }
 
 type wireSetResponse struct {
@@ -291,17 +364,24 @@ type wireDiffResponse struct {
 }
 
 type wireEntryRecord struct {
-	ID            string  `json:"id"`
-	BundleID      string  `json:"bundle_id"`
-	BundleVersion string  `json:"bundle_version"`
-	Question      string  `json:"question"`
-	Answer        *string `json:"answer"`
-	AnswerBytes   int     `json:"answer_bytes"`
-	ETag          string  `json:"etag"`
-	Revision      *uint64 `json:"revision"`
-	CreatedAt     string  `json:"created_at"`
-	UpdatedAt     string  `json:"updated_at"`
-	ExpiresAt     string  `json:"expires_at"`
+	ID                 string           `json:"id"`
+	BundleID           string           `json:"bundle_id"`
+	BundleVersion      string           `json:"bundle_version"`
+	Question           string           `json:"question"`
+	Answer             *string          `json:"answer"`
+	AnswerBytes        int              `json:"answer_bytes"`
+	ETag               string           `json:"etag"`
+	Revision           *uint64          `json:"revision"`
+	TrustStatus        TrustStatus      `json:"trust_status"`
+	VerifiedBy         *Actor           `json:"verified_by"`
+	VerifiedAt         string           `json:"verified_at"`
+	VerificationReason string           `json:"verification_reason"`
+	Provenance         *EntryProvenance `json:"provenance"`
+	Hits30d            *uint64          `json:"hits_30d"`
+	PendingV2Update    *bool            `json:"pending_v2_update"`
+	CreatedAt          string           `json:"created_at"`
+	UpdatedAt          string           `json:"updated_at"`
+	ExpiresAt          string           `json:"expires_at"`
 }
 
 type wireListEntriesResponse struct {
@@ -346,6 +426,10 @@ func mapWireCandidate(
 	if w.Revision != nil {
 		rev = *w.Revision
 	}
+	trustStatus := w.TrustStatus
+	if trustStatus == "" {
+		trustStatus = TrustStatusAutoCached
+	}
 	return Candidate{
 		Question:    w.Question,
 		Answer:      answer,
@@ -353,6 +437,8 @@ func mapWireCandidate(
 		Revision:    rev,
 		Probability: w.Probability,
 		MatchedBy:   w.MatchedBy,
+		TrustStatus: trustStatus,
+		Provenance:  w.Provenance,
 	}, true
 }
 
@@ -406,23 +492,34 @@ func (c *Client) getWithConfig(
 		return nil, err
 	}
 
-	effectiveVersion := req.BundleVersion
+	effectiveBundleID := wire.ServedBundleID
+	if effectiveBundleID == "" {
+		effectiveBundleID = req.BundleID
+	}
+	effectiveVersion := wire.ServedBundleVersion
+	if effectiveVersion == "" {
+		effectiveVersion = req.BundleVersion
+	}
 	if effectiveVersion == "" {
 		effectiveVersion = DefaultBundleVersion
 	}
 
 	candidates := make([]Candidate, 0, len(wire.Candidates))
 	for _, raw := range wire.Candidates {
-		if mapped, ok := mapWireCandidate(raw, wire.Encrypted, keyring, cacheID, req.BundleID, effectiveVersion); ok {
+		if mapped, ok := mapWireCandidate(raw, wire.Encrypted, keyring, cacheID, effectiveBundleID, effectiveVersion); ok {
 			candidates = append(candidates, mapped)
 		}
 	}
 
 	return &GetResponse{
-		CacheID:    wire.CacheID,
-		Encrypted:  wire.Encrypted,
-		Candidates: candidates,
-		Reason:     wire.Reason,
+		CacheID:             wire.CacheID,
+		Encrypted:           wire.Encrypted,
+		ServedBundleVersion: effectiveVersion,
+		ServedBundleID:      wire.ServedBundleID,
+		GoldenLock:          wire.GoldenLock,
+		StageCandidate:      wire.StageCandidate,
+		Candidates:          candidates,
+		Reason:              wire.Reason,
 	}, nil
 }
 
@@ -468,6 +565,12 @@ func (c *Client) setWithOptions(
 	if err := validateUTF8Field("if_match", req.IfMatch); err != nil {
 		return nil, err
 	}
+	if err := validateProvenanceUTF8(req.Provenance); err != nil {
+		return nil, err
+	}
+	if err := validateDocumentsUTF8(req.Documents); err != nil {
+		return nil, err
+	}
 	if err := validateSetRequest(req); err != nil {
 		return nil, err
 	}
@@ -505,6 +608,8 @@ func (c *Client) setWithOptions(
 		IfMatch:         req.IfMatch,
 		IfRevision:      req.IfRevision,
 		ExpireInSeconds: req.ExpireInSeconds,
+		Provenance:      req.Provenance,
+		Documents:       req.Documents,
 	}
 	if req.ExpireAt != nil {
 		body.ExpireAt = req.ExpireAt.UTC().Format(time.RFC3339Nano)
@@ -714,18 +819,29 @@ func (c *Client) listEntriesWithConfig(
 		if raw.Revision != nil {
 			rev = *raw.Revision
 		}
+		trustStatus := raw.TrustStatus
+		if trustStatus == "" {
+			trustStatus = TrustStatusAutoCached
+		}
 		items = append(items, EntryRecord{
-			ID:            raw.ID,
-			BundleID:      raw.BundleID,
-			BundleVersion: raw.BundleVersion,
-			Question:      raw.Question,
-			Answer:        answer,
-			AnswerBytes:   raw.AnswerBytes,
-			ETag:          raw.ETag,
-			Revision:      rev,
-			CreatedAt:     raw.CreatedAt,
-			UpdatedAt:     raw.UpdatedAt,
-			ExpiresAt:     raw.ExpiresAt,
+			ID:                 raw.ID,
+			BundleID:           raw.BundleID,
+			BundleVersion:      raw.BundleVersion,
+			Question:           raw.Question,
+			Answer:             answer,
+			AnswerBytes:        raw.AnswerBytes,
+			ETag:               raw.ETag,
+			Revision:           rev,
+			TrustStatus:        trustStatus,
+			VerifiedBy:         raw.VerifiedBy,
+			VerifiedAt:         raw.VerifiedAt,
+			VerificationReason: raw.VerificationReason,
+			Provenance:         raw.Provenance,
+			Hits30d:            raw.Hits30d,
+			PendingV2Update:    raw.PendingV2Update,
+			CreatedAt:          raw.CreatedAt,
+			UpdatedAt:          raw.UpdatedAt,
+			ExpiresAt:          raw.ExpiresAt,
 		})
 	}
 

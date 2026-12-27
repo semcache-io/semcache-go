@@ -102,9 +102,87 @@ func (c *Cache) DeleteBundle(ctx context.Context, bundleID string) (*DeleteBundl
 	return c.client.DeleteBundle(ctx, c.cacheID, bundleID)
 }
 
+// DeleteVersion deletes a single bundle version and its entries in this cache.
+func (c *Cache) DeleteVersion(ctx context.Context, req DeleteVersionRequest) (*DeleteVersionResponse, error) {
+	return c.client.DeleteVersion(ctx, c.cacheID, req)
+}
+
 // DeleteBundles deletes multiple bundles concurrently in this cache.
 func (c *Cache) DeleteBundles(ctx context.Context, bundleIDs []string, concurrency int) []DeleteBundlesResult {
 	return c.client.DeleteBundles(ctx, c.cacheID, bundleIDs, concurrency)
+}
+
+// UpsertBundleMetadata upserts bundle-level metadata and/or version-level
+// labels, change notes, and document manifests in this cache.
+func (c *Cache) UpsertBundleMetadata(ctx context.Context, req UpsertBundleMetadataRequest) (*UpsertBundleMetadataResponse, error) {
+	return c.client.UpsertBundleMetadata(ctx, c.cacheID, req)
+}
+
+// GoldenLock pins a bundle to a Golden version in this cache.
+func (c *Cache) GoldenLock(ctx context.Context, req GoldenLockRequest) (*GoldenLockRecord, error) {
+	return c.client.GoldenLock(ctx, c.cacheID, req)
+}
+
+// GoldenApprove promotes a reviewed candidate version (or rolls back) as the
+// active Golden version in this cache.
+func (c *Cache) GoldenApprove(ctx context.Context, req GoldenApproveRequest) (*GoldenApproveResponse, error) {
+	return c.client.GoldenApprove(ctx, c.cacheID, req)
+}
+
+// GoldenUnlock removes the active Golden Lock from a bundle in this cache.
+func (c *Cache) GoldenUnlock(ctx context.Context, req GoldenUnlockRequest) (*GoldenLockRecord, error) {
+	return c.client.GoldenUnlock(ctx, c.cacheID, req)
+}
+
+// GoldenFreeze freezes a candidate bundle version for change review in this cache.
+func (c *Cache) GoldenFreeze(ctx context.Context, req GoldenFreezeRequest) (*GoldenFreezeResponse, error) {
+	return c.client.GoldenFreeze(ctx, c.cacheID, req)
+}
+
+// GoldenUnfreeze reopens a frozen candidate bundle version for edits in this cache.
+func (c *Cache) GoldenUnfreeze(ctx context.Context, req GoldenFreezeRequest) (*GoldenFreezeResponse, error) {
+	return c.client.GoldenUnfreeze(ctx, c.cacheID, req)
+}
+
+// GoldenStatus returns the Golden Lock state and pending candidate versions
+// for a bundle in this cache.
+func (c *Cache) GoldenStatus(ctx context.Context, req GoldenStatusRequest) (*GoldenStatusResponse, error) {
+	return c.client.GoldenStatus(ctx, c.cacheID, req)
+}
+
+// GoldenList returns one page of Golden-Locked bundle summaries in this cache.
+func (c *Cache) GoldenList(ctx context.Context, req GoldenListRequest) (*Page[GoldenLockStatusSummary], error) {
+	return c.client.GoldenList(ctx, c.cacheID, req)
+}
+
+// IterGoldenList returns an auto-paginating Go 1.24 iterator over Golden-Locked
+// bundle summaries in this cache.
+func (c *Cache) IterGoldenList(ctx context.Context, req GoldenListRequest) iter.Seq2[GoldenLockStatusSummary, error] {
+	return c.client.IterGoldenList(ctx, c.cacheID, req)
+}
+
+// GoldenReview compares the active Golden version against a candidate version
+// in this cache, using this cache handle's keyring for decryption when encrypted.
+func (c *Cache) GoldenReview(ctx context.Context, req GoldenReviewRequest) (*GoldenReviewResponse, error) {
+	return c.client.goldenReviewWithConfig(ctx, c.cacheID, req, c.keyring)
+}
+
+// GoldenHistory returns one page of Golden Lock audit history records for a
+// bundle in this cache.
+func (c *Cache) GoldenHistory(ctx context.Context, req GoldenHistoryRequest) (*Page[GoldenLockHistoryRecord], error) {
+	return c.client.GoldenHistory(ctx, c.cacheID, req)
+}
+
+// IterGoldenHistory returns an auto-paginating Go 1.24 iterator over Golden
+// Lock audit history records for a bundle in this cache.
+func (c *Cache) IterGoldenHistory(ctx context.Context, req GoldenHistoryRequest) iter.Seq2[GoldenLockHistoryRecord, error] {
+	return c.client.IterGoldenHistory(ctx, c.cacheID, req)
+}
+
+// GoldenCopyVersion copies entries forward from one bundle version into a
+// candidate version in this cache.
+func (c *Cache) GoldenCopyVersion(ctx context.Context, req GoldenCopyVersionRequest) (*GoldenCopyVersionResponse, error) {
+	return c.client.GoldenCopyVersion(ctx, c.cacheID, req)
 }
 
 // Diff compares answers for a question across two versions of a bundle in this cache.
@@ -298,6 +376,123 @@ func (b *Bundle) Delete(ctx context.Context, question string) (*DeleteResponse, 
 // DeleteAll deletes all versions and entries for this bundle ID.
 func (b *Bundle) DeleteAll(ctx context.Context) (*DeleteBundleResponse, error) {
 	return b.cache.DeleteBundle(ctx, b.bundleID)
+}
+
+func (b *Bundle) resolveRequiredVersion(explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if b.bundleVersion != "" {
+		return b.bundleVersion
+	}
+	return DefaultBundleVersion
+}
+
+// DeleteVersion deletes a single version of this bundle. When bundleVersion is
+// omitted or empty, this handle's bound version (or DefaultBundleVersion) is deleted.
+func (b *Bundle) DeleteVersion(ctx context.Context, bundleVersion ...string) (*DeleteVersionResponse, error) {
+	var ver string
+	if len(bundleVersion) > 0 {
+		ver = bundleVersion[0]
+	}
+	return b.cache.DeleteVersion(ctx, DeleteVersionRequest{
+		BundleID:      b.bundleID,
+		BundleVersion: b.resolveRequiredVersion(ver),
+	})
+}
+
+// UpsertBundleMetadata upserts metadata and/or document manifests for this
+// bundle. BundleID is bound automatically; BundleVersion defaults to this
+// handle's version when non-empty.
+func (b *Bundle) UpsertBundleMetadata(ctx context.Context, req UpsertBundleMetadataRequest) (*UpsertBundleMetadataResponse, error) {
+	req.BundleID = b.bundleID
+	if req.BundleVersion == "" && b.bundleVersion != "" {
+		req.BundleVersion = b.bundleVersion
+	}
+	return b.cache.UpsertBundleMetadata(ctx, req)
+}
+
+// GoldenLock pins this bundle to a Golden version. BundleID is bound
+// automatically; BundleVersion defaults to this handle's version (or DefaultBundleVersion).
+func (b *Bundle) GoldenLock(ctx context.Context, req GoldenLockRequest) (*GoldenLockRecord, error) {
+	req.BundleID = b.bundleID
+	req.BundleVersion = b.resolveRequiredVersion(req.BundleVersion)
+	return b.cache.GoldenLock(ctx, req)
+}
+
+// GoldenApprove promotes a reviewed candidate version (or rolls back) as the
+// active Golden version for this bundle. BundleID is bound automatically;
+// BundleVersion defaults to this handle's version (or DefaultBundleVersion).
+func (b *Bundle) GoldenApprove(ctx context.Context, req GoldenApproveRequest) (*GoldenApproveResponse, error) {
+	req.BundleID = b.bundleID
+	req.BundleVersion = b.resolveRequiredVersion(req.BundleVersion)
+	return b.cache.GoldenApprove(ctx, req)
+}
+
+// GoldenUnlock removes the active Golden Lock from this bundle.
+func (b *Bundle) GoldenUnlock(ctx context.Context, req GoldenUnlockRequest) (*GoldenLockRecord, error) {
+	req.BundleID = b.bundleID
+	return b.cache.GoldenUnlock(ctx, req)
+}
+
+// GoldenFreeze freezes a candidate version of this bundle for change review.
+// BundleID is bound automatically; BundleVersion defaults to this handle's
+// version (or DefaultBundleVersion).
+func (b *Bundle) GoldenFreeze(ctx context.Context, req GoldenFreezeRequest) (*GoldenFreezeResponse, error) {
+	req.BundleID = b.bundleID
+	req.BundleVersion = b.resolveRequiredVersion(req.BundleVersion)
+	return b.cache.GoldenFreeze(ctx, req)
+}
+
+// GoldenUnfreeze reopens a frozen candidate version of this bundle for edits.
+// BundleID is bound automatically; BundleVersion defaults to this handle's
+// version (or DefaultBundleVersion).
+func (b *Bundle) GoldenUnfreeze(ctx context.Context, req GoldenFreezeRequest) (*GoldenFreezeResponse, error) {
+	req.BundleID = b.bundleID
+	req.BundleVersion = b.resolveRequiredVersion(req.BundleVersion)
+	return b.cache.GoldenUnfreeze(ctx, req)
+}
+
+// GoldenStatus returns the Golden Lock state and pending candidate versions
+// for this bundle.
+func (b *Bundle) GoldenStatus(ctx context.Context, req GoldenStatusRequest) (*GoldenStatusResponse, error) {
+	req.BundleID = b.bundleID
+	return b.cache.GoldenStatus(ctx, req)
+}
+
+// GoldenReview compares this bundle's active Golden version against a candidate
+// version. BundleID is bound automatically; CandidateVersion defaults to this
+// handle's bound version when empty.
+func (b *Bundle) GoldenReview(ctx context.Context, req GoldenReviewRequest) (*GoldenReviewResponse, error) {
+	req.BundleID = b.bundleID
+	if req.CandidateVersion == "" && b.bundleVersion != "" {
+		req.CandidateVersion = b.bundleVersion
+	}
+	return b.cache.GoldenReview(ctx, req)
+}
+
+// GoldenHistory returns one page of Golden Lock audit history for this bundle.
+func (b *Bundle) GoldenHistory(ctx context.Context, req GoldenHistoryRequest) (*Page[GoldenLockHistoryRecord], error) {
+	req.BundleID = b.bundleID
+	return b.cache.GoldenHistory(ctx, req)
+}
+
+// IterGoldenHistory returns an auto-paginating Go 1.24 iterator over Golden
+// Lock audit history for this bundle.
+func (b *Bundle) IterGoldenHistory(ctx context.Context, req GoldenHistoryRequest) iter.Seq2[GoldenLockHistoryRecord, error] {
+	req.BundleID = b.bundleID
+	return b.cache.IterGoldenHistory(ctx, req)
+}
+
+// GoldenCopyVersion copies entries forward from one version of this bundle into
+// a candidate version. BundleID is bound automatically; FromVersion defaults to
+// this handle's bound version when empty.
+func (b *Bundle) GoldenCopyVersion(ctx context.Context, req GoldenCopyVersionRequest) (*GoldenCopyVersionResponse, error) {
+	req.BundleID = b.bundleID
+	if req.FromVersion == "" && b.bundleVersion != "" {
+		req.FromVersion = b.bundleVersion
+	}
+	return b.cache.GoldenCopyVersion(ctx, req)
 }
 
 // Diff compares answers for question between fromVersion and toVersion of this bundle.

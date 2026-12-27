@@ -36,10 +36,11 @@ const (
 	headerSize          = 1 + KeyIDSize + saltSize + nonceSize + digestSize // 85
 	minPayloadSize      = headerSize + tagSize                              // 101
 
-	kidPrefix           = "semcache.kid.v1\x00"
-	answerKeyInfo       = "semcache.answer.v1"
-	digestKeyInfo       = "semcache.digest.v1"
-	bundleVersionPrefix = "semcache.bundle_version.v1\x00"
+	kidPrefix                   = "semcache.kid.v1\x00"
+	answerKeyInfo               = "semcache.answer.v1"
+	digestKeyInfo               = "semcache.digest.v1"
+	bundleVersionPrefix         = "semcache.bundle_version.v1\x00"
+	bundleManifestVersionPrefix = "semcache.bundle_manifest_version.v1\x00"
 )
 
 // AnswerBinding identifies the cache context authenticated alongside an
@@ -462,4 +463,61 @@ func BundleVersion(parts []BundlePart) string {
 		h.Write(it.content)
 	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+}
+
+// BundleVersionFromManifest computes a deterministic, order-independent
+// "sha256:<64-hex>" version identifier from a list of DocumentManifestEntry
+// descriptors, matching the canonical cross-SDK algorithm byte-for-byte.
+// The input slice is not modified.
+func BundleVersionFromManifest(docs []DocumentManifestEntry) (string, error) {
+	type item struct {
+		key  []byte
+		hash []byte
+	}
+	normalized := make([]item, len(docs))
+	for i, d := range docs {
+		if !utf8.ValidString(d.DocID) {
+			return "", fmt.Errorf("semcache: document[%d].doc_id must be valid UTF-8", i)
+		}
+		if !utf8.ValidString(d.Filename) {
+			return "", fmt.Errorf("semcache: document[%d].filename must be valid UTF-8", i)
+		}
+		if !utf8.ValidString(d.Hash) {
+			return "", fmt.Errorf("semcache: document[%d].hash must be valid UTF-8", i)
+		}
+		key := strings.TrimSpace(d.DocID)
+		if key == "" {
+			key = strings.TrimSpace(d.Filename)
+		}
+		if key == "" {
+			return "", fmt.Errorf("semcache: document[%d] must have non-empty doc_id or filename", i)
+		}
+		hash := strings.TrimSpace(d.Hash)
+		if hash == "" {
+			return "", fmt.Errorf("semcache: document[%d].hash must not be empty", i)
+		}
+		normalized[i] = item{
+			key:  []byte(key),
+			hash: []byte(hash),
+		}
+	}
+	sort.Slice(normalized, func(i, j int) bool {
+		if cmp := bytes.Compare(normalized[i].key, normalized[j].key); cmp != 0 {
+			return cmp < 0
+		}
+		return bytes.Compare(normalized[i].hash, normalized[j].hash) < 0
+	})
+
+	h := sha256.New()
+	h.Write([]byte(bundleManifestVersionPrefix))
+	var lenBuf [8]byte
+	for _, it := range normalized {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(it.key)))
+		h.Write(lenBuf[:])
+		h.Write(it.key)
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(it.hash)))
+		h.Write(lenBuf[:])
+		h.Write(it.hash)
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
 }

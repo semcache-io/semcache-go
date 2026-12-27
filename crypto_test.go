@@ -411,3 +411,151 @@ func TestShouldComputeDeterministicOrderIndependentBundleVersion(t *testing.T) {
 
 	t.Logf("Cross-SDK BundleVersion([b.txt:beta, a.txt:alpha]) = %s", gotBA)
 }
+
+func TestShouldComputeDeterministicOrderIndependentBundleVersionFromManifest(t *testing.T) {
+	docA := DocumentManifestEntry{
+		DocID:     "refund-doc",
+		Filename:  "refunds.pdf",
+		Hash:      "sha256:aaa111",
+		SizeBytes: 2048,
+	}
+	docB := DocumentManifestEntry{
+		Filename:  "addendum.pdf",
+		Hash:      "sha256:bbb222",
+		SizeBytes: 512,
+	}
+
+	inputAB := []DocumentManifestEntry{docA, docB}
+	inputBA := []DocumentManifestEntry{docB, docA}
+
+	vAB, err := BundleVersionFromManifest(inputAB)
+	if err != nil {
+		t.Fatalf("BundleVersionFromManifest(AB): %v", err)
+	}
+	vBA, err := BundleVersionFromManifest(inputBA)
+	if err != nil {
+		t.Fatalf("BundleVersionFromManifest(BA): %v", err)
+	}
+	if vAB != vBA {
+		t.Fatalf("BundleVersionFromManifest must be order-independent: AB=%s, BA=%s", vAB, vBA)
+	}
+	if !strings.HasPrefix(vAB, "sha256:") || len(vAB) != len("sha256:")+64 {
+		t.Fatalf("unexpected BundleVersionFromManifest format: %q", vAB)
+	}
+	// Caller slice must not be mutated.
+	if inputBA[0].Filename != "addendum.pdf" || inputBA[1].DocID != "refund-doc" {
+		t.Fatalf("BundleVersionFromManifest mutated caller slice: %+v", inputBA)
+	}
+
+	// Independently verify exact cross-SDK SHA-256 wire formula.
+	wantHash := sha256.New()
+	wantHash.Write([]byte("semcache.bundle_manifest_version.v1\x00"))
+	for _, pair := range [][2]string{
+		{"addendum.pdf", "sha256:bbb222"},
+		{"refund-doc", "sha256:aaa111"},
+	} {
+		var lenBuf [8]byte
+		lenBuf[7] = byte(len(pair[0]))
+		wantHash.Write(lenBuf[:])
+		wantHash.Write([]byte(pair[0]))
+		lenBuf[7] = byte(len(pair[1]))
+		wantHash.Write(lenBuf[:])
+		wantHash.Write([]byte(pair[1]))
+	}
+	want := "sha256:" + hex.EncodeToString(wantHash.Sum(nil))
+	if vAB != want {
+		t.Fatalf("BundleVersionFromManifest = %s, want %s", vAB, want)
+	}
+
+	// Whitespace-only DocID falls back to trimmed Filename; Hash is trimmed.
+	trimmed, err := BundleVersionFromManifest([]DocumentManifestEntry{
+		{DocID: "   ", Filename: "  addendum.pdf  ", Hash: "  sha256:bbb222  ", SizeBytes: 512},
+		{DocID: "  refund-doc  ", Filename: "ignored.pdf", Hash: " sha256:aaa111 ", SizeBytes: 2048},
+	})
+	if err != nil {
+		t.Fatalf("BundleVersionFromManifest(trimmed): %v", err)
+	}
+	if trimmed != vAB {
+		t.Fatalf("trimmed manifest hash %s != %s", trimmed, vAB)
+	}
+
+	// Changing a document hash changes the version fingerprint.
+	changed, err := BundleVersionFromManifest([]DocumentManifestEntry{
+		docA,
+		{Filename: "addendum.pdf", Hash: "sha256:ccc333", SizeBytes: 512},
+	})
+	if err != nil {
+		t.Fatalf("BundleVersionFromManifest(changed): %v", err)
+	}
+	if changed == vAB {
+		t.Fatal("BundleVersionFromManifest must change when a document hash changes")
+	}
+
+	// Duplicate keys with different hashes must sort deterministically by hash.
+	dup1, err := BundleVersionFromManifest([]DocumentManifestEntry{
+		{DocID: "same", Filename: "f", Hash: "sha256:222"},
+		{DocID: "same", Filename: "f", Hash: "sha256:111"},
+	})
+	if err != nil {
+		t.Fatalf("dup1: %v", err)
+	}
+	dup2, err := BundleVersionFromManifest([]DocumentManifestEntry{
+		{DocID: "same", Filename: "f", Hash: "sha256:111"},
+		{DocID: "same", Filename: "f", Hash: "sha256:222"},
+	})
+	if err != nil {
+		t.Fatalf("dup2: %v", err)
+	}
+	if dup1 != dup2 {
+		t.Fatalf("duplicate keys must be order-independent: %s vs %s", dup1, dup2)
+	}
+
+	// Multibyte UTF-8 keys and hashes work deterministically.
+	utf8A, err := BundleVersionFromManifest([]DocumentManifestEntry{
+		{DocID: "合同/café", Filename: "a.pdf", Hash: "sha256:αβ"},
+		{Filename: "policy.pdf", Hash: "sha256:00"},
+	})
+	if err != nil {
+		t.Fatalf("utf8A: %v", err)
+	}
+	utf8B, err := BundleVersionFromManifest([]DocumentManifestEntry{
+		{Filename: "policy.pdf", Hash: "sha256:00"},
+		{DocID: "合同/café", Filename: "a.pdf", Hash: "sha256:αβ"},
+	})
+	if err != nil {
+		t.Fatalf("utf8B: %v", err)
+	}
+	if utf8A != utf8B {
+		t.Fatalf("multibyte UTF-8 manifest hash must be order-independent: %s vs %s", utf8A, utf8B)
+	}
+
+	// Empty manifest slice hashes prefix deterministically (matches Rust/TS/Python).
+	emptyVer, err := BundleVersionFromManifest(nil)
+	if err != nil {
+		t.Fatalf("empty manifest: %v", err)
+	}
+	emptyWantHash := sha256.Sum256([]byte("semcache.bundle_manifest_version.v1\x00"))
+	if emptyVer != "sha256:"+hex.EncodeToString(emptyWantHash[:]) {
+		t.Fatalf("empty manifest hash = %s", emptyVer)
+	}
+
+	// Validation errors.
+	badUTF8 := string([]byte{0xff, 0xfe})
+	invalidCases := []struct {
+		name string
+		docs []DocumentManifestEntry
+	}{
+		{"empty_key", []DocumentManifestEntry{{DocID: "  ", Filename: " ", Hash: "sha256:111"}}},
+		{"empty_hash", []DocumentManifestEntry{{Filename: "a.pdf", Hash: "  "}}},
+		{"bad_utf8_doc_id", []DocumentManifestEntry{{DocID: badUTF8, Filename: "a.pdf", Hash: "sha256:111"}}},
+		{"bad_utf8_filename", []DocumentManifestEntry{{Filename: badUTF8, Hash: "sha256:111"}}},
+		{"bad_utf8_hash", []DocumentManifestEntry{{Filename: "a.pdf", Hash: badUTF8}}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := BundleVersionFromManifest(tc.docs); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}

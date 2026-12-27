@@ -323,6 +323,14 @@ func WithGetConsistent(consistent bool) BundleGetOption {
 	}
 }
 
+// WithBypassGoldenLock explicitly bypasses an active Golden Lock to inspect
+// the requested bundle version (requires golden_lock:bypass scope).
+func WithBypassGoldenLock(bypass bool) BundleGetOption {
+	return func(req *GetRequest) {
+		req.BypassGoldenLock = bypass
+	}
+}
+
 type bundleSetConfig struct {
 	req               SetRequest
 	ifRevisionSet     bool
@@ -400,6 +408,20 @@ func WithExpireAt(t time.Time) BundleSetOption {
 	}
 }
 
+// WithProvenance attaches caller-supplied provenance metadata to the stored entry.
+func WithProvenance(provenance *EntryProvenance) BundleSetOption {
+	return func(cfg *bundleSetConfig) {
+		cfg.req.Provenance = provenance
+	}
+}
+
+// WithDocuments attaches a document manifest upserted for the bundle version.
+func WithDocuments(documents []DocumentManifestEntry) BundleSetOption {
+	return func(cfg *bundleSetConfig) {
+		cfg.req.Documents = documents
+	}
+}
+
 // GetOrSetOption configures Bundle.GetOrSet.
 type GetOrSetOption func(*GetOrSetRequest)
 
@@ -410,8 +432,29 @@ func WithGetOrSetConsistent(consistent bool) GetOrSetOption {
 	}
 }
 
+// WithGetOrSetBypassGoldenLock explicitly bypasses an active Golden Lock on lookup.
+func WithGetOrSetBypassGoldenLock(bypass bool) GetOrSetOption {
+	return func(req *GetOrSetRequest) {
+		req.BypassGoldenLock = bypass
+	}
+}
+
+// WithGetOrSetDocuments attaches a document manifest upserted when storing on a miss.
+func WithGetOrSetDocuments(documents []DocumentManifestEntry) GetOrSetOption {
+	return func(req *GetOrSetRequest) {
+		req.Documents = documents
+	}
+}
+
 // DiffOption configures Bundle.Diff.
 type DiffOption func(*DiffRequest)
+
+// WithDiffConsistent requests a strongly consistent diff lookup.
+func WithDiffConsistent(consistent bool) DiffOption {
+	return func(req *DiffRequest) {
+		req.Consistent = consistent
+	}
+}
 
 // ListEntriesOption configures Bundle.ListEntries and Bundle.IterEntries.
 type ListEntriesOption func(*ListEntriesRequest)
@@ -474,5 +517,12 @@ func WithVersionsLimit(limit int) VersionsOption {
 func WithVersionsCursor(cursor string) VersionsOption {
 	return func(req *VersionsRequest) {
 		req.Cursor = cursor
+	}
+}
+
+// WithVersionsConsistent requests a strongly consistent version listing.
+func WithVersionsConsistent(consistent bool) VersionsOption {
+	return func(req *VersionsRequest) {
+		req.Consistent = consistent
 	}
 }

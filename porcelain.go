@@ -59,6 +59,9 @@ func (c *Client) getOrSetWithConfig(
 	if err := validateUTF8Field("question", req.Question); err != nil {
 		return GetOrSetOutcome{}, err
 	}
+	if err := validateDocumentsUTF8(req.Documents); err != nil {
+		return GetOrSetOutcome{}, err
+	}
 
 	sanitizedQuestion := SanitizeQuestion(req.Question)
 	if utf8.RuneCountInString(sanitizedQuestion) > MaxQuestionChars {
@@ -76,11 +79,12 @@ func (c *Client) getOrSetWithConfig(
 
 	var degradeErr error
 	res, err := c.getWithConfig(ctx, cacheID, GetRequest{
-		BundleID:      req.BundleID,
-		BundleVersion: req.BundleVersion,
-		Question:      sanitizedQuestion,
-		K:             1,
-		Consistent:    req.Consistent,
+		BundleID:         req.BundleID,
+		BundleVersion:    req.BundleVersion,
+		Question:         sanitizedQuestion,
+		K:                1,
+		Consistent:       req.Consistent,
+		BypassGoldenLock: req.BypassGoldenLock,
 	}, keyring, c.getTimeout)
 	if err == nil {
 		if len(res.Candidates) > 0 {
@@ -145,6 +149,8 @@ func (c *Client) getOrSetWithConfig(
 		Answer:          produced.Answer,
 		ExpireInSeconds: expireInSeconds,
 		ExpireAt:        expireAt,
+		Provenance:      produced.Provenance,
+		Documents:       req.Documents,
 	}, keyring, c.getTimeout, false)
 	if setErr != nil {
 		var se *Error

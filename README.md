@@ -7,7 +7,7 @@
 Official, zero-dependency Go SDK for [Semcache](https://semcache.io) — semantic and exact response caching for LLM, RAG, and AI agent workloads.
 
 - **Zero external dependencies** — built exclusively on the Go 1.24+ standard library (`net/http`, `crypto/aes`, `crypto/cipher`, `crypto/hkdf`, `iter`, `context`).
-- **Two clean layers** — low-level plumbing on `*Client` covering all 9 public endpoints, plus ergonomic porcelain (`*Cache`, `*Bundle`, fail-open `GetOrSet`, Go 1.24 `iter.Seq2` auto-pagination, bounded concurrent `DeleteBundles`, and deterministic `BundleVersion`).
+- **Two clean layers** — low-level plumbing on `*Client` covering all public data-plane endpoints (including Golden Lock governance and bundle metadata), plus ergonomic porcelain (`*Cache`, `*Bundle`, fail-open `GetOrSet`, Go 1.24 `iter.Seq2` auto-pagination, bounded concurrent `DeleteBundles`, and deterministic `BundleVersion` / `BundleVersionFromManifest` hashing).
 - **Client-side AES-256-GCM encryption** — encrypt answers locally before they leave your process, with seamless key rotation via `*Keyring`.
 - **Resilient by default** — bounded retries with full-jitter backoff and `Retry-After` support, redirect blocking so bearer tokens never leak, and fail-open read-through caching.
 
@@ -202,7 +202,7 @@ client, err := semcache.NewClient(
 
 ## Low-Level Plumbing API
 
-`*Client` directly exposes all 9 public endpoints with full `context.Context` support:
+`*Client` exposes the public data-plane endpoints with full `context.Context` support (and scoped equivalents on `*Cache` and `*Bundle`):
 
 | Method | Endpoint |
 |---|---|
@@ -210,11 +210,23 @@ client, err := semcache.NewClient(
 | `Get(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/get` |
 | `Set(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/set` |
 | `Delete(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/delete` |
+| `DeleteVersion(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/delete-version` |
 | `DeleteBundle(ctx, cacheID, bundleID)` | `POST /v1/caches/{cache_id}/delete-bundle` |
 | `Diff(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/diff` |
 | `ListEntries(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/entries` |
 | `ListBundles(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/bundles` |
+| `UpsertBundleMetadata(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/bundles/metadata` |
 | `BundleVersions(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/versions` |
+| `GoldenLock(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/golden-lock/lock` |
+| `GoldenApprove(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/golden-lock/approve` |
+| `GoldenUnlock(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/golden-lock/unlock` |
+| `GoldenFreeze(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/golden-lock/freeze` |
+| `GoldenUnfreeze(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/golden-lock/unfreeze` |
+| `GoldenStatus(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/golden-lock/status` |
+| `GoldenList(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/golden-lock/list` |
+| `GoldenReview(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/golden-lock/review` |
+| `GoldenHistory(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/golden-lock/history` |
+| `GoldenCopyVersion(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/golden-lock/copy-version` |
 
 Conditional writes (`OnlyIfNew`, `IfMatch`, `IfRevision`) are validated client-side for mutual exclusivity and are never retried automatically.
 
