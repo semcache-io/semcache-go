@@ -443,6 +443,7 @@ type BundleSummaryRecord struct {
 	PendingVersionCount uint64                  `json:"pending_version_count,omitempty"`
 	VerifiedEntryCount  uint64                  `json:"verified_entry_count,omitempty"`
 	Documents           []DocumentManifestEntry `json:"documents,omitempty"`
+	MetadataRevision    string                  `json:"metadata_revision,omitempty"`
 }
 
 // VersionsRequest is the input for POST /v1/caches/{cache_id}/versions.
