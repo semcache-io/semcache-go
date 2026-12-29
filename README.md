@@ -210,6 +210,7 @@ client, err := semcache.NewClient(
 | `Get(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/get` |
 | `Set(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/set` |
 | `Delete(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/delete` |
+| `DeleteIfRevision(ctx, cacheID, req, rev)` | `POST /v1/caches/{cache_id}/delete` (guarded by `if_revision`) |
 | `DeleteVersion(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/delete-version` |
 | `DeleteBundle(ctx, cacheID, bundleID)` | `POST /v1/caches/{cache_id}/delete-bundle` |
 | `Diff(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/diff` |
@@ -228,7 +229,7 @@ client, err := semcache.NewClient(
 | `GoldenHistory(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/golden-lock/history` |
 | `GoldenCopyVersion(ctx, cacheID, req)` | `POST /v1/caches/{cache_id}/golden-lock/copy-version` |
 
-Conditional writes (`OnlyIfNew`, `IfMatch`, `IfRevision`) are validated client-side for mutual exclusivity and are never retried automatically.
+Conditional writes (`OnlyIfNew`, `IfMatch`, `IfRevision`) and guarded deletes (`DeleteIfRevision`) are validated client-side and are never retried automatically.
 
 ## Development
 

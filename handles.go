@@ -97,6 +97,12 @@ func (c *Cache) Delete(ctx context.Context, req DeleteRequest) (*DeleteResponse,
 	return c.client.Delete(ctx, c.cacheID, req)
 }
 
+// DeleteIfRevision deletes a single entry from this cache only when its live
+// revision matches revision (>= 1).
+func (c *Cache) DeleteIfRevision(ctx context.Context, req DeleteRequest, revision uint64) (*DeleteResponse, error) {
+	return c.client.DeleteIfRevision(ctx, c.cacheID, req, revision)
+}
+
 // DeleteBundle deletes all versions and entries for bundleID in this cache.
 func (c *Cache) DeleteBundle(ctx context.Context, bundleID string) (*DeleteBundleResponse, error) {
 	return c.client.DeleteBundle(ctx, c.cacheID, bundleID)
@@ -371,6 +377,16 @@ func (b *Bundle) Delete(ctx context.Context, question string) (*DeleteResponse, 
 		BundleVersion: b.bundleVersion,
 		Question:      question,
 	})
+}
+
+// DeleteIfRevision deletes the cached entry for question in this bundle only
+// when its live revision matches revision (>= 1).
+func (b *Bundle) DeleteIfRevision(ctx context.Context, question string, revision uint64) (*DeleteResponse, error) {
+	return b.cache.DeleteIfRevision(ctx, DeleteRequest{
+		BundleID:      b.bundleID,
+		BundleVersion: b.bundleVersion,
+		Question:      question,
+	}, revision)
 }
 
 // DeleteAll deletes all versions and entries for this bundle ID.

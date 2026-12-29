@@ -357,3 +357,40 @@ func TestShouldExerciseScopedBundleHandleAndImmutabilityAndConcurrency(t *testin
 	}
 	wg.Wait()
 }
+
+func TestCacheAndBundleDeleteIfRevision(t *testing.T) {
+	ctx := context.Background()
+	var captured []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		captured = append(captured, body)
+		deleted := body["if_revision"] != float64(7)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"cache_id": testCacheID, "deleted": deleted})
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	cache, err := c.Cache(testCacheID)
+	if err != nil {
+		t.Fatalf("Cache: %v", err)
+	}
+	bundle := cache.Bundle("  policy / α  ", " v2 ")
+
+	stale, err := bundle.DeleteIfRevision(ctx, "  Refund window?  ", 7)
+	if err != nil || stale.Deleted {
+		t.Fatalf("Bundle.DeleteIfRevision stale: res=%+v err=%v", stale, err)
+	}
+	ok, err := cache.DeleteIfRevision(ctx, DeleteRequest{
+		BundleID:      "  policy / α  ",
+		BundleVersion: " v2 ",
+		Question:      "  Refund window?  ",
+	}, 8)
+	if err != nil || !ok.Deleted {
+		t.Fatalf("Cache.DeleteIfRevision ok: res=%+v err=%v", ok, err)
+	}
+	if len(captured) != 2 || captured[0]["if_revision"] != float64(7) || captured[1]["if_revision"] != float64(8) {
+		t.Fatalf("unexpected captured requests: %+v", captured)
+	}
+}

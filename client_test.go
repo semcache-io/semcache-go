@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1437,5 +1438,95 @@ func TestShouldUnmarshalNoCandidatesReasonValues(t *testing.T) {
 	}
 	if diffRes.From.Reason != NoCandidatesUnavailable || diffRes.To.Reason != NoCandidatesNoMatch {
 		t.Fatalf("unexpected diff reasons: from=%q to=%q", diffRes.From.Reason, diffRes.To.Reason)
+	}
+}
+
+func TestShouldSupportGuardedDeleteAndPreserveUnkeyedDeleteRequestLiterals(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var captured []map[string]any
+	var return503 atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(bodyBytes, &body)
+		if r.Header.Get("Idempotency-Key") == "" {
+			t.Errorf("missing Idempotency-Key on delete")
+		}
+		mu.Lock()
+		captured = append(captured, body)
+		mu.Unlock()
+		if return503.Load() {
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"kind": "unavailable", "detail": "temporary"})
+			return
+		}
+		deleted := true
+		if rev, ok := body["if_revision"].(float64); ok && rev == 99 {
+			deleted = false
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"cache_id": testCacheID, "deleted": deleted})
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, WithRetryPolicy(RetryPolicy{
+		MaxAttempts:    3,
+		InitialBackoff: 5 * time.Millisecond,
+		MaxBackoff:     10 * time.Millisecond,
+	}))
+
+	// Unkeyed DeleteRequest literal must remain source-compatible (3 fields unchanged).
+	unkeyed := DeleteRequest{"  café / policy  ", " v1 / α ", "  What is the SLA?  "}
+
+	// Reject revision == 0 client-side with zero network calls.
+	_, err := c.DeleteIfRevision(ctx, testCacheID, unkeyed, 0)
+	var se *Error
+	if !errors.As(err, &se) || se.Kind != ErrorInvalidInput {
+		t.Fatalf("expected ErrorInvalidInput for revision 0, got %v", err)
+	}
+	mu.Lock()
+	if len(captured) != 0 {
+		t.Fatalf("expected 0 network calls for invalid revision, got %d", len(captured))
+	}
+	mu.Unlock()
+
+	// Unguarded Delete omits if_revision and preserves literal Unicode + whitespace IDs.
+	res, err := c.Delete(ctx, testCacheID, unkeyed)
+	if err != nil || !res.Deleted {
+		t.Fatalf("Delete: res=%+v err=%v", res, err)
+	}
+
+	// Guarded DeleteIfRevision sends exact if_revision and returns Deleted=false on stale with no unguarded retry.
+	stale, err := c.DeleteIfRevision(ctx, testCacheID, unkeyed, 99)
+	if err != nil || stale.Deleted {
+		t.Fatalf("DeleteIfRevision stale: res=%+v err=%v", stale, err)
+	}
+
+	// Guarded DeleteIfRevision does not retry automatically on 503.
+	return503.Store(true)
+	_, err = c.DeleteIfRevision(ctx, testCacheID, DeleteRequest{BundleID: "b1", Question: "Q?"}, 3)
+	if !errors.As(err, &se) || se.Kind != ErrorUnavailable {
+		t.Fatalf("expected ErrorUnavailable on 503, got %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 3 {
+		t.Fatalf("expected 3 requests total (no retry on stale or 503), got %d", len(captured))
+	}
+	if _, hasGuard := captured[0]["if_revision"]; hasGuard {
+		t.Fatalf("unguarded Delete must omit if_revision, got %+v", captured[0])
+	}
+	if captured[0]["bundle_id"] != "  café / policy  " || captured[0]["bundle_version"] != " v1 / α " || captured[0]["question"] != "  What is the SLA?  " {
+		t.Fatalf("literal IDs altered on unguarded Delete: %+v", captured[0])
+	}
+	if captured[1]["if_revision"] != float64(99) || captured[1]["bundle_id"] != "  café / policy  " || captured[1]["bundle_version"] != " v1 / α " {
+		t.Fatalf("unexpected guarded payload: %+v", captured[1])
+	}
+	if captured[2]["if_revision"] != float64(3) {
+		t.Fatalf("unexpected 503 guarded payload: %+v", captured[2])
 	}
 }

@@ -343,6 +343,13 @@ type wireSetResponse struct {
 	Revision *uint64 `json:"revision"`
 }
 
+type wireDeleteRequest struct {
+	BundleID      string  `json:"bundle_id"`
+	BundleVersion string  `json:"bundle_version,omitempty"`
+	Question      string  `json:"question"`
+	IfRevision    *uint64 `json:"if_revision,omitempty"`
+}
+
 type wireDeleteBundleRequest struct {
 	BundleID string `json:"bundle_id"`
 }
@@ -635,6 +642,23 @@ func (c *Client) setWithOptions(
 
 // Delete calls POST /v1/caches/{cache_id}/delete to remove a single cached entry.
 func (c *Client) Delete(ctx context.Context, cacheID string, req DeleteRequest) (*DeleteResponse, error) {
+	return c.deleteEntry(ctx, cacheID, req, nil)
+}
+
+// DeleteIfRevision calls POST /v1/caches/{cache_id}/delete with an optimistic
+// concurrency revision guard (>= 1). Returns Deleted=false when the entry is
+// absent or its live revision no longer matches, and never retries automatically.
+func (c *Client) DeleteIfRevision(ctx context.Context, cacheID string, req DeleteRequest, revision uint64) (*DeleteResponse, error) {
+	if revision < 1 {
+		return nil, invalidInputError(
+			"if_revision must be >= 1",
+			FieldError{Field: "if_revision", Message: "must be >= 1"},
+		)
+	}
+	return c.deleteEntry(ctx, cacheID, req, &revision)
+}
+
+func (c *Client) deleteEntry(ctx context.Context, cacheID string, req DeleteRequest, ifRevision *uint64) (*DeleteResponse, error) {
 	if err := validateCacheID(cacheID); err != nil {
 		return nil, err
 	}
@@ -647,9 +671,14 @@ func (c *Client) Delete(ctx context.Context, cacheID string, req DeleteRequest) 
 	if err := validateUTF8Field("question", req.Question); err != nil {
 		return nil, err
 	}
-	req.Question = SanitizeQuestion(req.Question)
+	body := wireDeleteRequest{
+		BundleID:      req.BundleID,
+		BundleVersion: req.BundleVersion,
+		Question:      SanitizeQuestion(req.Question),
+		IfRevision:    ifRevision,
+	}
 	var resp DeleteResponse
-	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "delete"), req, &resp, true, newIdempotencyKey(), c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "delete"), body, &resp, ifRevision == nil, newIdempotencyKey(), c.callTimeout); err != nil {
 		return nil, err
 	}
 	return &resp, nil
