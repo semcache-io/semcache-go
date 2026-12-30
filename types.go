@@ -308,10 +308,11 @@ type SetRequest struct {
 
 // SetResponse is returned by Client.Set.
 type SetResponse struct {
-	CacheID  string `json:"cache_id"`
-	Stored   bool   `json:"stored"`
-	ETag     string `json:"etag,omitempty"`
-	Revision uint64 `json:"revision,omitempty"`
+	CacheID       string `json:"cache_id"`
+	Stored        bool   `json:"stored"`
+	ETag          string `json:"etag,omitempty"`
+	Revision      uint64 `json:"revision,omitempty"`
+	BundleVersion string `json:"bundle_version,omitempty"`
 }
 
 // DeleteRequest is the input for POST /v1/caches/{cache_id}/delete.

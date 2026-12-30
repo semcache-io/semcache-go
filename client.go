@@ -337,10 +337,11 @@ type wireSetRequest struct {
 }
 
 type wireSetResponse struct {
-	CacheID  string  `json:"cache_id"`
-	Stored   bool    `json:"stored"`
-	ETag     string  `json:"etag"`
-	Revision *uint64 `json:"revision"`
+	CacheID       string  `json:"cache_id"`
+	Stored        bool    `json:"stored"`
+	ETag          string  `json:"etag"`
+	Revision      *uint64 `json:"revision"`
+	BundleVersion string  `json:"bundle_version"`
 }
 
 type wireDeleteRequest struct {
@@ -633,10 +634,11 @@ func (c *Client) setWithOptions(
 		rev = *wire.Revision
 	}
 	return &SetResponse{
-		CacheID:  wire.CacheID,
-		Stored:   wire.Stored,
-		ETag:     wire.ETag,
-		Revision: rev,
+		CacheID:       wire.CacheID,
+		Stored:        wire.Stored,
+		ETag:          wire.ETag,
+		Revision:      rev,
+		BundleVersion: wire.BundleVersion,
 	}, nil
 }
 
