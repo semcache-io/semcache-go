@@ -246,7 +246,16 @@ func (c *Client) doJSONForCache(
 				}
 			} else if status >= 200 && status < 300 {
 				if out != nil {
-					if err := json.Unmarshal(bodyBytes, out); err != nil {
+					trimmed := bytes.TrimSpace(bodyBytes)
+					if len(trimmed) == 0 || trimmed[0] != '{' {
+						return &Error{
+							Kind:      ErrorInternal,
+							Status:    status,
+							Detail:    "decode response JSON: expected JSON object body",
+							RequestID: resp.Header.Get("X-Request-Id"),
+						}
+					}
+					if err := json.Unmarshal(trimmed, out); err != nil {
 						return &Error{
 							Kind:      ErrorInternal,
 							Status:    status,
