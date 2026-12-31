@@ -19,7 +19,7 @@ const (
 	MaxQuestionChars = 4096
 
 	// Version is the semantic version of this SDK.
-	Version = "0.3.0"
+	Version = "0.3.1"
 )
 
 // SanitizeQuestion removes invisible Unicode control characters (category Cc)

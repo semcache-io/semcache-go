@@ -775,8 +775,8 @@ func TestShouldDecode421WrongRegionAndProblemDetails(t *testing.T) {
 }
 
 func TestShouldNeverEmitThresholdInGetAndDiffJSONPayloads(t *testing.T) {
-	if Version != "0.3.0" {
-		t.Fatalf("Version = %q, want %q", Version, "0.3.0")
+	if Version != "0.3.1" {
+		t.Fatalf("Version = %q, want %q", Version, "0.3.1")
 	}
 
 	getJSON, err := json.Marshal(GetRequest{
@@ -816,8 +816,8 @@ func TestShouldNeverEmitThresholdInGetAndDiffJSONPayloads(t *testing.T) {
 
 	var seenGet, seenDiff int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("User-Agent"); got != "semcache-go/0.3.0" {
-			t.Errorf("User-Agent = %q, want semcache-go/0.3.0", got)
+		if got := r.Header.Get("User-Agent"); got != "semcache-go/0.3.1" {
+			t.Errorf("User-Agent = %q, want semcache-go/0.3.1", got)
 		}
 		body, _ := io.ReadAll(r.Body)
 		var payload map[string]any

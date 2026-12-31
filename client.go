@@ -338,16 +338,16 @@ type wireGetResponse struct {
 }
 
 type wireSetRequest struct {
-	BundleID        string                  `json:"bundle_id"`
-	BundleVersion   string                  `json:"bundle_version,omitempty"`
-	Question        string                  `json:"question"`
-	Answer          string                  `json:"answer"`
-	AnswerEncrypted *bool                   `json:"answer_encrypted,omitempty"`
-	OnlyIfNew       bool                    `json:"only_if_new,omitempty"`
-	IfMatch         string                  `json:"if_match,omitempty"`
-	IfRevision      *uint64                 `json:"if_revision,omitempty"`
-	ExpireInSeconds uint64                  `json:"expire_in_seconds,omitempty"`
-	ExpireAt        string                  `json:"expire_at,omitempty"`
+	BundleID        string                   `json:"bundle_id"`
+	BundleVersion   string                   `json:"bundle_version,omitempty"`
+	Question        string                   `json:"question"`
+	Answer          string                   `json:"answer"`
+	AnswerEncrypted *bool                    `json:"answer_encrypted,omitempty"`
+	OnlyIfNew       bool                     `json:"only_if_new,omitempty"`
+	IfMatch         string                   `json:"if_match,omitempty"`
+	IfRevision      *uint64                  `json:"if_revision,omitempty"`
+	ExpireInSeconds uint64                   `json:"expire_in_seconds,omitempty"`
+	ExpireAt        string                   `json:"expire_at,omitempty"`
 	Provenance      *EntryProvenance         `json:"provenance,omitempty"`
 	Documents       *[]DocumentManifestEntry `json:"documents,omitempty"`
 }
