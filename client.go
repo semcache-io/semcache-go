@@ -69,6 +69,17 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 	if cfg.hasHTTP && cfg.httpClient == nil {
 		return nil, fmt.Errorf("semcache: http client must not be nil")
 	}
+	if cfg.apiKey != "" {
+		for i := 0; i < len(cfg.apiKey); i++ {
+			b := cfg.apiKey[i]
+			if b < 0x21 || b > 0x7E {
+				return nil, invalidInputError(
+					"api_key must contain only visible ASCII characters (no whitespace or control characters)",
+					FieldError{Field: "api_key", Message: "contains invalid characters"},
+				)
+			}
+		}
+	}
 	if cfg.keyring != nil {
 		if err := cfg.keyring.validate(); err != nil {
 			return nil, err
@@ -337,8 +348,8 @@ type wireSetRequest struct {
 	IfRevision      *uint64                 `json:"if_revision,omitempty"`
 	ExpireInSeconds uint64                  `json:"expire_in_seconds,omitempty"`
 	ExpireAt        string                  `json:"expire_at,omitempty"`
-	Provenance      *EntryProvenance        `json:"provenance,omitempty"`
-	Documents       []DocumentManifestEntry `json:"documents,omitempty"`
+	Provenance      *EntryProvenance         `json:"provenance,omitempty"`
+	Documents       *[]DocumentManifestEntry `json:"documents,omitempty"`
 }
 
 type wireSetResponse struct {
@@ -622,7 +633,10 @@ func (c *Client) setWithOptions(
 		IfRevision:      req.IfRevision,
 		ExpireInSeconds: req.ExpireInSeconds,
 		Provenance:      req.Provenance,
-		Documents:       req.Documents,
+	}
+	if req.Documents != nil {
+		docs := req.Documents
+		body.Documents = &docs
 	}
 	if req.ExpireAt != nil {
 		body.ExpireAt = req.ExpireAt.UTC().Format(time.RFC3339Nano)

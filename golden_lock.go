@@ -64,8 +64,37 @@ func (c *Client) UpsertBundleMetadata(ctx context.Context, cacheID string, req U
 		return nil, err
 	}
 
+	type wireUpsertBundleMetadataRequest struct {
+		BundleID      string                   `json:"bundle_id"`
+		BundleVersion string                   `json:"bundle_version,omitempty"`
+		Title         string                   `json:"title,omitempty"`
+		Description   string                   `json:"description,omitempty"`
+		Tags          *[]string                `json:"tags,omitempty"`
+		OwnerTeam     string                   `json:"owner_team,omitempty"`
+		VersionLabel  string                   `json:"version_label,omitempty"`
+		ChangeNote    string                   `json:"change_note,omitempty"`
+		Documents     *[]DocumentManifestEntry `json:"documents,omitempty"`
+	}
+	wireReq := wireUpsertBundleMetadataRequest{
+		BundleID:      req.BundleID,
+		BundleVersion: req.BundleVersion,
+		Title:         req.Title,
+		Description:   req.Description,
+		OwnerTeam:     req.OwnerTeam,
+		VersionLabel:  req.VersionLabel,
+		ChangeNote:    req.ChangeNote,
+	}
+	if req.Tags != nil {
+		tags := req.Tags
+		wireReq.Tags = &tags
+	}
+	if req.Documents != nil {
+		docs := req.Documents
+		wireReq.Documents = &docs
+	}
+
 	var resp UpsertBundleMetadataResponse
-	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "bundles/metadata"), req, &resp, false, "", c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "bundles/metadata"), wireReq, &resp, false, "", c.callTimeout); err != nil {
 		return nil, err
 	}
 	return &resp, nil

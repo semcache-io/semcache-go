@@ -352,6 +352,13 @@ func WithOnlyIfNew() BundleSetOption {
 // WithIfMatch stores the entry only if the current entry's ETag matches etag.
 func WithIfMatch(etag string) BundleSetOption {
 	return func(cfg *bundleSetConfig) {
+		if strings.TrimSpace(etag) == "" {
+			cfg.err = invalidInputError(
+				"if_match must not be empty",
+				FieldError{Field: "if_match", Message: "must not be empty"},
+			)
+			return
+		}
 		cfg.req.IfMatch = etag
 	}
 }

@@ -235,6 +235,26 @@ func decodeFieldErrors(raw json.RawMessage) []FieldError {
 	return nil
 }
 
+func isKnownErrorKind(kind ErrorKind) bool {
+	switch kind {
+	case ErrorInvalidInput,
+		ErrorUnauthorized,
+		ErrorForbidden,
+		ErrorNotFound,
+		ErrorMethodNotAllowed,
+		ErrorConflict,
+		ErrorPayloadTooLarge,
+		ErrorWrongRegion,
+		ErrorRateLimited,
+		ErrorUnavailable,
+		ErrorDeadlineExceeded,
+		ErrorInternal:
+		return true
+	default:
+		return false
+	}
+}
+
 func decodeErrorResponse(status int, header http.Header, body []byte, now time.Time) *Error {
 	retryAfter, hasRetryAfter := parseRetryAfter(header.Get("Retry-After"), now)
 	reqID := strings.TrimSpace(header.Get("X-Request-Id"))
@@ -244,8 +264,8 @@ func decodeErrorResponse(status int, header http.Header, body []byte, now time.T
 		var p wireProblem
 		if err := json.Unmarshal(body, &p); err == nil {
 			kind := statusToKind(status)
-			if p.Kind != "" {
-				kind = ErrorKind(p.Kind)
+			if candidate := ErrorKind(p.Kind); isKnownErrorKind(candidate) {
+				kind = candidate
 			}
 			detail := p.Detail
 			if detail == "" {

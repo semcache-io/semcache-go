@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestShouldDecryptGoldenLockedAndAliasedReadsUsingServedBundleAAD(t *testing.T) {
@@ -1433,5 +1434,115 @@ func TestShouldPreserveEmptyQuestionsSliceOnGoldenCopyVersion(t *testing.T) {
 	}
 	if _, exists := bodies[1]["questions"]; exists {
 		t.Fatalf("expected 'questions' to be omitted when nil, got %+v", bodies[1])
+	}
+}
+
+func TestShouldHardenP3ValidationErrorDecodingAndEmptySlices(t *testing.T) {
+	ctx := context.Background()
+
+	// BB-277: API key with control char/newline rejected without leaking secret.
+	secret := "semc_secret_123\n"
+	_, err := NewClient(WithAPIKey(secret))
+	if err == nil {
+		t.Fatal("expected error for API key with newline")
+	}
+	if strings.Contains(err.Error(), "semc_secret_123") {
+		t.Fatalf("error leaked secret: %v", err)
+	}
+
+	// BB-279: unknown problem kind in 503 falls back to statusToKind -> retryable & degradable.
+	errUnknown := decodeErrorResponse(
+		http.StatusServiceUnavailable,
+		http.Header{"Content-Type": []string{"application/json"}},
+		[]byte(`{"kind":"Status","detail":"upstream proxy"}`),
+		time.Now(),
+	)
+	if errUnknown.Kind != ErrorUnavailable || !errUnknown.IsRetryable() || !errUnknown.IsDegradable() {
+		t.Fatalf("expected 503 unknown kind to fall back to ErrorUnavailable, got %+v", errUnknown)
+	}
+
+	// BB-274 + BB-275 + BB-276 + BB-278 against mock server.
+	var metaBodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/bundles/metadata") {
+			raw, _ := io.ReadAll(r.Body)
+			var m map[string]any
+			_ = json.Unmarshal(raw, &m)
+			metaBodies = append(metaBodies, m)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cache_id":  testCacheID,
+				"bundle_id": "b1",
+				"updated":   true,
+			})
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/get") {
+			// BB-278: 401 with truncated body must remain ErrorUnauthorized (401), not 503.
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("ResponseWriter does not implement Hijacker")
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = rw.WriteString("HTTP/1.1 401 Unauthorized\r\nContent-Length: 500\r\nContent-Type: application/json\r\n\r\n{\"kind\":\"unauth")
+			_ = rw.Flush()
+			_ = conn.Close()
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+
+	// BB-274: non-nil empty Documents and Tags slices serialize explicitly as [].
+	if _, err := c.UpsertBundleMetadata(ctx, testCacheID, UpsertBundleMetadataRequest{
+		BundleID:      "b1",
+		BundleVersion: "v1",
+		Tags:          []string{},
+		Documents:     []DocumentManifestEntry{},
+	}); err != nil {
+		t.Fatalf("UpsertBundleMetadata(empty slices): %v", err)
+	}
+	if _, ok := metaBodies[0]["tags"]; !ok {
+		t.Fatalf("expected explicit empty tags key in JSON, got %+v", metaBodies[0])
+	}
+	if _, ok := metaBodies[0]["documents"]; !ok {
+		t.Fatalf("expected explicit empty documents key in JSON, got %+v", metaBodies[0])
+	}
+
+	cacheHandle, err := c.Cache(testCacheID)
+	if err != nil {
+		t.Fatalf("Cache: %v", err)
+	}
+
+	// BB-275: WithIfMatch("") fails with ErrorInvalidInput instead of silently dropping guard.
+	_, err = cacheHandle.Bundle("b1").Set(ctx, "Q?", "A", WithIfMatch(""))
+	var scErr *Error
+	if !errors.As(err, &scErr) || scErr.Kind != ErrorInvalidInput {
+		t.Fatalf("expected ErrorInvalidInput for empty WithIfMatch, got %v", err)
+	}
+
+	// BB-276: Bundle("").ListEntries and IterEntries reject blank bundle_id.
+	_, err = cacheHandle.Bundle("").ListEntries(ctx)
+	if !errors.As(err, &scErr) || scErr.Kind != ErrorInvalidInput {
+		t.Fatalf("expected ErrorInvalidInput for Bundle('').ListEntries, got %v", err)
+	}
+	var iterErr error
+	for _, e := range cacheHandle.Bundle("").IterEntries(ctx) {
+		iterErr = e
+	}
+	if !errors.As(iterErr, &scErr) || scErr.Kind != ErrorInvalidInput {
+		t.Fatalf("expected ErrorInvalidInput for Bundle('').IterEntries, got %v", iterErr)
+	}
+
+	// BB-278: truncated 401 response keeps ErrorUnauthorized (401).
+	_, err = c.Get(ctx, testCacheID, GetRequest{BundleID: "b1", Question: "Q?"})
+	if !errors.As(err, &scErr) || scErr.Kind != ErrorUnauthorized || scErr.Status != http.StatusUnauthorized {
+		t.Fatalf("expected 401 ErrorUnauthorized on truncated 401 body, got %+v", err)
 	}
 }

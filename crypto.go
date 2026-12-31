@@ -270,7 +270,7 @@ func computeAnswerDigest(key []byte, cacheUUID [16]byte, plaintext []byte) ([]by
 }
 
 func appendLP32(dst []byte, s string) ([]byte, error) {
-	if len(s) > math.MaxUint32 {
+	if uint64(len(s)) > math.MaxUint32 {
 		return nil, errors.New("semcache: binding field exceeds maximum length")
 	}
 	dst = binary.BigEndian.AppendUint32(dst, uint32(len(s)))

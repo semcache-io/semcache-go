@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"strings"
 )
 
 // Cache is a scoped handle bound to a single cache ID, optional per-cache
@@ -554,12 +555,26 @@ func (b *Bundle) buildListEntriesRequest(opts []ListEntriesOption) ListEntriesRe
 // ListEntries returns one page of active entries scoped to this bundle
 // (and its bound version unless WithAllVersions(true) is set).
 func (b *Bundle) ListEntries(ctx context.Context, opts ...ListEntriesOption) (*ListEntriesResponse, error) {
+	if strings.TrimSpace(b.bundleID) == "" {
+		return nil, invalidInputError(
+			"bundle_id must not be empty",
+			FieldError{Field: "bundle_id", Message: "must not be empty"},
+		)
+	}
 	return b.cache.ListEntries(ctx, b.buildListEntriesRequest(opts))
 }
 
 // IterEntries returns an auto-paginating Go 1.24 iterator over active entries
 // scoped to this bundle (and its bound version unless WithAllVersions(true) is set).
 func (b *Bundle) IterEntries(ctx context.Context, opts ...ListEntriesOption) iter.Seq2[EntryRecord, error] {
+	if strings.TrimSpace(b.bundleID) == "" {
+		return func(yield func(EntryRecord, error) bool) {
+			yield(EntryRecord{}, invalidInputError(
+				"bundle_id must not be empty",
+				FieldError{Field: "bundle_id", Message: "must not be empty"},
+			))
+		}
+	}
 	return b.cache.IterEntries(ctx, b.buildListEntriesRequest(opts))
 }
 

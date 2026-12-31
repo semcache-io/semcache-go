@@ -211,7 +211,7 @@ func (c *Client) doJSONForCache(
 			}
 			_ = resp.Body.Close()
 
-			if readErr != nil {
+			if readErr != nil && (status >= 200 && status < 300 || ctx.Err() != nil) {
 				if cerr := ctx.Err(); cerr != nil {
 					return &Error{
 						Kind:   ErrorDeadlineExceeded,
@@ -274,6 +274,9 @@ func (c *Client) doJSONForCache(
 					RequestID: resp.Header.Get("X-Request-Id"),
 				}
 			} else {
+				if readErr != nil {
+					bodyBytes = nil
+				}
 				apiErr = decodeErrorResponse(status, resp.Header, bodyBytes, time.Now())
 			}
 		}

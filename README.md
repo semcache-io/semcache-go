@@ -7,7 +7,7 @@
 Official, zero-dependency Go SDK for [Semcache](https://semcache.io) — semantic and exact response caching for LLM, RAG, and AI agent workloads.
 
 - **Zero external dependencies** — built exclusively on the Go 1.24+ standard library (`net/http`, `crypto/aes`, `crypto/cipher`, `crypto/hkdf`, `iter`, `context`).
-- **Two clean layers** — low-level plumbing on `*Client` covering all public data-plane endpoints (including Golden Lock governance and bundle metadata), plus ergonomic porcelain (`*Cache`, `*Bundle`, fail-open `GetOrSet`, Go 1.24 `iter.Seq2` auto-pagination, bounded concurrent `DeleteBundles`, and deterministic `BundleVersion` / `BundleVersionFromManifest` hashing).
+- **Two clean layers** — low-level plumbing on `*Client` covering core cache, bundle metadata, and Golden Lock HTTP endpoints, plus ergonomic porcelain (`*Cache`, `*Bundle`, fail-open `GetOrSet`, Go 1.24 `iter.Seq2` auto-pagination, bounded concurrent `DeleteBundles`, and deterministic `BundleVersion` / `BundleVersionFromManifest` hashing).
 - **Client-side AES-256-GCM encryption** — encrypt answers locally before they leave your process, with seamless key rotation via `*Keyring`.
 - **Resilient by default** — bounded retries with full-jitter backoff and `Retry-After` support, redirect blocking so bearer tokens never leak, and fail-open read-through caching.
 
