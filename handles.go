@@ -36,6 +36,11 @@ func (c *Client) Cache(cacheID string, opts ...CacheOption) (*Cache, error) {
 	if cfg.hasKeyring {
 		keyring = cfg.keyring
 	}
+	if keyring != nil {
+		if err := keyring.validate(); err != nil {
+			return nil, err
+		}
+	}
 	return &Cache{
 		client:                 c,
 		cacheID:                cacheID,

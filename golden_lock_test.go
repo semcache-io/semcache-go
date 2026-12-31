@@ -1378,3 +1378,60 @@ func TestShouldRetryDeleteVersionWithStableIdempotencyKeyAndValidateNewInputs(t 
 		t.Fatalf("plainCache.GoldenReview failed: %v", err)
 	}
 }
+
+func TestShouldPreserveEmptyQuestionsSliceOnGoldenCopyVersion(t *testing.T) {
+	ctx := context.Background()
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		bodies = append(bodies, raw)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"cache_id":        testCacheID,
+			"bundle_id":       "b1",
+			"from_version":    "v1",
+			"to_version":      "v2",
+			"copied_count":    0,
+			"skipped_count":   0,
+			"to_version_hash": "sha256:empty",
+		})
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+
+	// 1. Non-nil empty slice MUST serialize `"questions": []` (copy 0 entries, NOT all).
+	if _, err := c.GoldenCopyVersion(ctx, testCacheID, GoldenCopyVersionRequest{
+		BundleID:    "b1",
+		FromVersion: "v1",
+		ToVersion:   "v2",
+		Questions:   []string{},
+		Overwrite:   true,
+	}); err != nil {
+		t.Fatalf("GoldenCopyVersion(empty slice): %v", err)
+	}
+	rawEmpty, exists := bodies[0]["questions"]
+	if !exists {
+		t.Fatalf("expected explicit empty 'questions' key in JSON body, got %+v", bodies[0])
+	}
+	arr, ok := rawEmpty.([]any)
+	if !ok || len(arr) != 0 {
+		t.Fatalf("expected empty JSON array for questions, got %#v", rawEmpty)
+	}
+
+	// 2. Nil slice omits `"questions"` (copy all entries).
+	if _, err := c.GoldenCopyVersion(ctx, testCacheID, GoldenCopyVersionRequest{
+		BundleID:    "b1",
+		FromVersion: "v1",
+		ToVersion:   "v2",
+		Questions:   nil,
+	}); err != nil {
+		t.Fatalf("GoldenCopyVersion(nil slice): %v", err)
+	}
+	if _, exists := bodies[1]["questions"]; exists {
+		t.Fatalf("expected 'questions' to be omitted when nil, got %+v", bodies[1])
+	}
+}

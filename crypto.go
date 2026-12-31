@@ -200,6 +200,24 @@ func decodeBase64Key(raw string) ([]byte, error) {
 	return decoded, nil
 }
 
+func (k *Keyring) validate() error {
+	if k == nil {
+		return errors.New("semcache: keyring must not be nil")
+	}
+	if len(k.current) != KeySize {
+		return fmt.Errorf("semcache: keyring is not initialized (current key must be %d bytes, got %d; construct with NewKeyring or NewKeyringFromBase64)", KeySize, len(k.current))
+	}
+	if len(k.byID) == 0 {
+		return errors.New("semcache: keyring is not initialized (construct with NewKeyring or NewKeyringFromBase64)")
+	}
+	for _, key := range k.byID {
+		if len(key) != KeySize {
+			return fmt.Errorf("semcache: keyring contains invalid key length (%d bytes, expected %d)", len(key), KeySize)
+		}
+	}
+	return nil
+}
+
 // CurrentKeyID returns a copy of the 8-byte key identifier for the active key.
 func (k *Keyring) CurrentKeyID() []byte {
 	if k == nil {
@@ -283,8 +301,8 @@ func buildAnswerAAD(version byte, keyID [KeyIDSize]byte, cacheUUID [16]byte, bin
 // EncryptAnswer encrypts plaintext with client-side AES-256-GCM bound to the
 // cache, bundle, bundle version, and question in binding.
 func EncryptAnswer(keyring *Keyring, binding AnswerBinding, plaintext string) ([]byte, error) {
-	if keyring == nil {
-		return nil, errors.New("semcache: keyring must not be nil")
+	if err := keyring.validate(); err != nil {
+		return nil, err
 	}
 	salt := make([]byte, saltSize)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
@@ -298,8 +316,8 @@ func EncryptAnswer(keyring *Keyring, binding AnswerBinding, plaintext string) ([
 }
 
 func encryptAnswerWithRandom(keyring *Keyring, binding AnswerBinding, plaintext string, salt, nonce []byte) ([]byte, error) {
-	if keyring == nil {
-		return nil, errors.New("semcache: keyring must not be nil")
+	if err := keyring.validate(); err != nil {
+		return nil, err
 	}
 	if len(salt) != saltSize {
 		return nil, fmt.Errorf("semcache: salt must be %d bytes (got %d)", saltSize, len(salt))
@@ -362,8 +380,8 @@ func encryptAnswerWithRandom(keyring *Keyring, binding AnswerBinding, plaintext 
 // verifying the key ID, authenticated binding, GCM tag, digest, and UTF-8
 // validity.
 func DecryptAnswer(keyring *Keyring, binding AnswerBinding, payload []byte) (string, error) {
-	if keyring == nil {
-		return "", errors.New("semcache: keyring must not be nil")
+	if err := keyring.validate(); err != nil {
+		return "", err
 	}
 	if len(payload) < minPayloadSize {
 		return "", fmt.Errorf("semcache: encrypted answer payload too short (%d bytes)", len(payload))

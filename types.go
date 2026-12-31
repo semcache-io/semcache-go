@@ -689,6 +689,9 @@ type GoldenLockHistoryRecord struct {
 }
 
 // GoldenCopyVersionRequest is the input for POST /v1/caches/{cache_id}/golden-lock/copy-version.
+//
+// When Questions is nil, all entries in FromVersion are copied. When Questions
+// is a non-nil empty slice ([]string{}), zero entries are copied.
 type GoldenCopyVersionRequest struct {
 	BundleID    string   `json:"bundle_id"`
 	FromVersion string   `json:"from_version"`

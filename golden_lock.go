@@ -27,8 +27,9 @@ func (c *Client) DeleteVersion(ctx context.Context, cacheID string, req DeleteVe
 }
 
 // UpsertBundleMetadata calls POST /v1/caches/{cache_id}/bundles/metadata to
-// upsert bundle-level metadata and/or version-level labels, change notes, and
-// document manifests.
+// replace bundle-level catalog metadata (Title, Description, Tags, OwnerTeam —
+// all four fields are replaced together; omitted fields clear existing values)
+// and/or update version-level labels, change notes, and document manifests.
 func (c *Client) UpsertBundleMetadata(ctx context.Context, cacheID string, req UpsertBundleMetadataRequest) (*UpsertBundleMetadataResponse, error) {
 	if err := validateCacheID(cacheID); err != nil {
 		return nil, err
@@ -400,7 +401,20 @@ func (c *Client) GoldenCopyVersion(ctx context.Context, cacheID string, req Gold
 	if err := validateUTF8Field("to_version", req.ToVersion); err != nil {
 		return nil, err
 	}
-	if len(req.Questions) > 0 {
+	type goldenCopyVersionWire struct {
+		BundleID    string    `json:"bundle_id"`
+		FromVersion string    `json:"from_version"`
+		ToVersion   string    `json:"to_version"`
+		Questions   *[]string `json:"questions,omitempty"`
+		Overwrite   bool      `json:"overwrite,omitempty"`
+	}
+	wire := goldenCopyVersionWire{
+		BundleID:    req.BundleID,
+		FromVersion: req.FromVersion,
+		ToVersion:   req.ToVersion,
+		Overwrite:   req.Overwrite,
+	}
+	if req.Questions != nil {
 		sanitized := make([]string, len(req.Questions))
 		for i, q := range req.Questions {
 			if err := validateUTF8Field(fmt.Sprintf("questions[%d]", i), q); err != nil {
@@ -408,11 +422,11 @@ func (c *Client) GoldenCopyVersion(ctx context.Context, cacheID string, req Gold
 			}
 			sanitized[i] = SanitizeQuestion(q)
 		}
-		req.Questions = sanitized
+		wire.Questions = &sanitized
 	}
 
 	var resp GoldenCopyVersionResponse
-	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "golden-lock/copy-version"), req, &resp, false, "", c.callTimeout); err != nil {
+	if err := c.doJSONForCache(ctx, cacheID, http.MethodPost, cachePath(cacheID, "golden-lock/copy-version"), wire, &resp, false, "", c.callTimeout); err != nil {
 		return nil, err
 	}
 	return &resp, nil

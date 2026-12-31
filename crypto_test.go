@@ -559,3 +559,31 @@ func TestShouldComputeDeterministicOrderIndependentBundleVersionFromManifest(t *
 		})
 	}
 }
+
+func TestShouldRejectZeroValueOrUninitializedKeyring(t *testing.T) {
+	var zero Keyring
+	binding := AnswerBinding{
+		CacheID:       "01960000-0000-7000-8000-000000000001",
+		BundleID:      "b1",
+		BundleVersion: "v1",
+		Question:      "Q?",
+	}
+
+	if _, err := EncryptAnswer(&zero, binding, "secret"); err == nil {
+		t.Fatal("EncryptAnswer must reject zero-value Keyring")
+	}
+	if _, err := DecryptAnswer(&zero, binding, make([]byte, minPayloadSize)); err == nil {
+		t.Fatal("DecryptAnswer must reject zero-value Keyring")
+	}
+	if _, err := NewClient(WithKeyring(&zero)); err == nil {
+		t.Fatal("NewClient must reject zero-value Keyring")
+	}
+
+	c, err := NewClient(WithEndpoint("http://localhost:8080"))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if _, err := c.Cache("01960000-0000-7000-8000-000000000001", WithCacheKeyring(&zero)); err == nil {
+		t.Fatal("Client.Cache must reject zero-value Keyring")
+	}
+}

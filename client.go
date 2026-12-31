@@ -69,6 +69,11 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 	if cfg.hasHTTP && cfg.httpClient == nil {
 		return nil, fmt.Errorf("semcache: http client must not be nil")
 	}
+	if cfg.keyring != nil {
+		if err := cfg.keyring.validate(); err != nil {
+			return nil, err
+		}
+	}
 
 	return &Client{
 		baseURL:               baseURL,
