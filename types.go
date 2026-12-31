@@ -471,15 +471,17 @@ type BundleVersionRecord struct {
 
 // UpsertBundleMetadataRequest is the input for POST /v1/caches/{cache_id}/bundles/metadata.
 type UpsertBundleMetadataRequest struct {
-	BundleID      string                  `json:"bundle_id"`
-	BundleVersion string                  `json:"bundle_version,omitempty"`
-	Title         string                  `json:"title,omitempty"`
-	Description   string                  `json:"description,omitempty"`
-	Tags          []string                `json:"tags,omitempty"`
-	OwnerTeam     string                  `json:"owner_team,omitempty"`
-	VersionLabel  string                  `json:"version_label,omitempty"`
-	ChangeNote    string                  `json:"change_note,omitempty"`
-	Documents     []DocumentManifestEntry `json:"documents,omitempty"`
+	BundleID          string                  `json:"bundle_id"`
+	BundleVersion     string                  `json:"bundle_version,omitempty"`
+	Title             string                  `json:"title,omitempty"`
+	Description       string                  `json:"description,omitempty"`
+	Tags              []string                `json:"tags,omitempty"`
+	OwnerTeam         string                  `json:"owner_team,omitempty"`
+	VersionLabel      string                  `json:"version_label,omitempty"`
+	ClearVersionLabel bool                    `json:"-"`
+	ChangeNote        string                  `json:"change_note,omitempty"`
+	ClearChangeNote   bool                    `json:"-"`
+	Documents         []DocumentManifestEntry `json:"documents,omitempty"`
 }
 
 // UpsertBundleMetadataResponse is returned by Client.UpsertBundleMetadata.

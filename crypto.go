@@ -483,6 +483,12 @@ func BundleVersion(parts []BundlePart) string {
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
+// trimASCIIWhitespace trims strictly ASCII whitespace (' ', '\t', '\n', '\r', '\v', '\f')
+// so cross-SDK manifest hashes never diverge on language-specific Unicode whitespace rules (BB-307).
+func trimASCIIWhitespace(s string) string {
+	return strings.Trim(s, " \t\n\r\v\f")
+}
+
 // BundleVersionFromManifest computes a deterministic, order-independent
 // "sha256:<64-hex>" version identifier from a list of DocumentManifestEntry
 // descriptors, matching the canonical cross-SDK algorithm byte-for-byte.
@@ -503,14 +509,14 @@ func BundleVersionFromManifest(docs []DocumentManifestEntry) (string, error) {
 		if !utf8.ValidString(d.Hash) {
 			return "", fmt.Errorf("semcache: document[%d].hash must be valid UTF-8", i)
 		}
-		key := strings.TrimSpace(d.DocID)
+		key := trimASCIIWhitespace(d.DocID)
 		if key == "" {
-			key = strings.TrimSpace(d.Filename)
+			key = trimASCIIWhitespace(d.Filename)
 		}
 		if key == "" {
 			return "", fmt.Errorf("semcache: document[%d] must have non-empty doc_id or filename", i)
 		}
-		hash := strings.TrimSpace(d.Hash)
+		hash := trimASCIIWhitespace(d.Hash)
 		if hash == "" {
 			return "", fmt.Errorf("semcache: document[%d].hash must not be empty", i)
 		}

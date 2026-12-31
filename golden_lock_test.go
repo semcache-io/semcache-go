@@ -1514,6 +1514,49 @@ func TestShouldHardenP3ValidationErrorDecodingAndEmptySlices(t *testing.T) {
 	if _, ok := metaBodies[0]["documents"]; !ok {
 		t.Fatalf("expected explicit empty documents key in JSON, got %+v", metaBodies[0])
 	}
+	if _, ok := metaBodies[0]["version_label"]; ok {
+		t.Fatalf("expected version_label omitted when unset, got %+v", metaBodies[0])
+	}
+	if _, ok := metaBodies[0]["change_note"]; ok {
+		t.Fatalf("expected change_note omitted when unset, got %+v", metaBodies[0])
+	}
+
+	// BB-274: ClearVersionLabel and ClearChangeNote send explicit empty strings on the wire.
+	if _, err := c.UpsertBundleMetadata(ctx, testCacheID, UpsertBundleMetadataRequest{
+		BundleID:          "b1",
+		BundleVersion:     "v1",
+		ClearVersionLabel: true,
+		ClearChangeNote:   true,
+	}); err != nil {
+		t.Fatalf("UpsertBundleMetadata(clear flags): %v", err)
+	}
+	if val, ok := metaBodies[1]["version_label"]; !ok || val != "" {
+		t.Fatalf("expected explicit empty version_label, got %+v", metaBodies[1])
+	}
+	if val, ok := metaBodies[1]["change_note"]; !ok || val != "" {
+		t.Fatalf("expected explicit empty change_note, got %+v", metaBodies[1])
+	}
+
+	// BB-274: setting both a non-empty value and Clear* fails validation client-side.
+	var clearErr *Error
+	_, err = c.UpsertBundleMetadata(ctx, testCacheID, UpsertBundleMetadataRequest{
+		BundleID:          "b1",
+		BundleVersion:     "v1",
+		VersionLabel:      "Release 1",
+		ClearVersionLabel: true,
+	})
+	if !errors.As(err, &clearErr) || clearErr.Kind != ErrorInvalidInput {
+		t.Fatalf("expected ErrorInvalidInput when VersionLabel and ClearVersionLabel both set, got %v", err)
+	}
+	_, err = c.UpsertBundleMetadata(ctx, testCacheID, UpsertBundleMetadataRequest{
+		BundleID:        "b1",
+		BundleVersion:   "v1",
+		ChangeNote:      "Updated",
+		ClearChangeNote: true,
+	})
+	if !errors.As(err, &clearErr) || clearErr.Kind != ErrorInvalidInput {
+		t.Fatalf("expected ErrorInvalidInput when ChangeNote and ClearChangeNote both set, got %v", err)
+	}
 
 	cacheHandle, err := c.Cache(testCacheID)
 	if err != nil {

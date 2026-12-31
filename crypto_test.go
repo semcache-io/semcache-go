@@ -539,6 +539,18 @@ func TestShouldComputeDeterministicOrderIndependentBundleVersionFromManifest(t *
 		t.Fatalf("empty manifest hash = %s", emptyVer)
 	}
 
+	// Cross-SDK canonical ASCII-only whitespace trimming vector (preserves U+FEFF, U+0085, U+001F).
+	canonVer, err := BundleVersionFromManifest([]DocumentManifestEntry{
+		{Filename: " \t\ufeffa.pdf\u0085\r\n ", Hash: " \x1fsha256:123\v\f "},
+	})
+	if err != nil {
+		t.Fatalf("canonical ASCII trim vector: %v", err)
+	}
+	const wantCanon = "sha256:a7857e1343569aaf98c90b9c4f51778f5906d23794cf014b5731fc80e97331be"
+	if canonVer != wantCanon {
+		t.Fatalf("canonical ASCII trim hash = %s, want %s", canonVer, wantCanon)
+	}
+
 	// Validation errors.
 	badUTF8 := string([]byte{0xff, 0xfe})
 	invalidCases := []struct {

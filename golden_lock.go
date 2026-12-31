@@ -64,6 +64,19 @@ func (c *Client) UpsertBundleMetadata(ctx context.Context, cacheID string, req U
 		return nil, err
 	}
 
+	if req.ClearVersionLabel && req.VersionLabel != "" {
+		return nil, invalidInputError("version_label and ClearVersionLabel cannot both be set", FieldError{
+			Field:   "version_label",
+			Message: "cannot set both VersionLabel and ClearVersionLabel",
+		})
+	}
+	if req.ClearChangeNote && req.ChangeNote != "" {
+		return nil, invalidInputError("change_note and ClearChangeNote cannot both be set", FieldError{
+			Field:   "change_note",
+			Message: "cannot set both ChangeNote and ClearChangeNote",
+		})
+	}
+
 	type wireUpsertBundleMetadataRequest struct {
 		BundleID      string                   `json:"bundle_id"`
 		BundleVersion string                   `json:"bundle_version,omitempty"`
@@ -71,8 +84,8 @@ func (c *Client) UpsertBundleMetadata(ctx context.Context, cacheID string, req U
 		Description   string                   `json:"description,omitempty"`
 		Tags          *[]string                `json:"tags,omitempty"`
 		OwnerTeam     string                   `json:"owner_team,omitempty"`
-		VersionLabel  string                   `json:"version_label,omitempty"`
-		ChangeNote    string                   `json:"change_note,omitempty"`
+		VersionLabel  *string                  `json:"version_label,omitempty"`
+		ChangeNote    *string                  `json:"change_note,omitempty"`
 		Documents     *[]DocumentManifestEntry `json:"documents,omitempty"`
 	}
 	wireReq := wireUpsertBundleMetadataRequest{
@@ -81,8 +94,20 @@ func (c *Client) UpsertBundleMetadata(ctx context.Context, cacheID string, req U
 		Title:         req.Title,
 		Description:   req.Description,
 		OwnerTeam:     req.OwnerTeam,
-		VersionLabel:  req.VersionLabel,
-		ChangeNote:    req.ChangeNote,
+	}
+	if req.ClearVersionLabel {
+		empty := ""
+		wireReq.VersionLabel = &empty
+	} else if req.VersionLabel != "" {
+		v := req.VersionLabel
+		wireReq.VersionLabel = &v
+	}
+	if req.ClearChangeNote {
+		empty := ""
+		wireReq.ChangeNote = &empty
+	} else if req.ChangeNote != "" {
+		v := req.ChangeNote
+		wireReq.ChangeNote = &v
 	}
 	if req.Tags != nil {
 		tags := req.Tags
